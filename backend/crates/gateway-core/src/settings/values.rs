@@ -25,11 +25,15 @@ pub struct SettingsValues {
     pub(crate) switch_account_on_queue_failure: bool,
     pub(crate) max_retry_after_seconds: u32,
     pub(crate) openai_guardian_reserved_concurrency: u32,
+    pub(crate) openai_oauth_guardian_review_model: bool,
+    pub(crate) openai_request_country: crate::account::OpenAiRequestCountry,
     pub(crate) openai_account_affinity: crate::account::AccountAffinity,
     pub(crate) max_account_rotations: u32,
     pub(crate) openai_session_affinity_ttl_hours: u32,
     pub(crate) responses_max_decompressed_body_bytes: u64,
     pub(crate) smart_scheduling: crate::account::SmartSchedulingConfig,
+    #[serde(default)]
+    pub(crate) quota_reset_window_weights: crate::account::ResetWindowWeights,
     pub(crate) rotation_strategy: String,
     pub(crate) model_mappings: Arc<BTreeMap<String, String>>,
     pub(crate) min_codex_desktop_version: Option<String>,
@@ -107,8 +111,42 @@ impl SettingsValues {
     }
 
     #[must_use]
+    pub const fn with_openai_oauth_guardian_review_model(mut self, enabled: bool) -> Self {
+        self.openai_oauth_guardian_review_model = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn openai_oauth_guardian_review_model(&self) -> bool {
+        self.openai_oauth_guardian_review_model
+    }
+
+    #[must_use]
+    pub fn with_openai_request_country(
+        mut self,
+        policy: crate::account::OpenAiRequestCountry,
+    ) -> Self {
+        self.openai_request_country = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn openai_request_country(&self) -> &crate::account::OpenAiRequestCountry {
+        &self.openai_request_country
+    }
+
+    #[must_use]
     pub fn request_profiles(&self) -> &BTreeMap<ProviderKind, crate::account::OpaqueProviderData> {
         &self.request_profiles
+    }
+
+    #[must_use]
+    pub const fn with_quota_reset_window_weights(
+        mut self,
+        weights: crate::account::ResetWindowWeights,
+    ) -> Self {
+        self.quota_reset_window_weights = weights;
+        self
     }
 
     #[must_use]
@@ -196,11 +234,14 @@ impl SettingsValues {
             switch_account_on_queue_failure: false,
             max_retry_after_seconds: 240,
             openai_guardian_reserved_concurrency: 0,
+            openai_oauth_guardian_review_model: true,
+            openai_request_country: Default::default(),
             openai_account_affinity: crate::account::AccountAffinity::default(),
             max_account_rotations: 3,
             openai_session_affinity_ttl_hours: 24,
             responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
             smart_scheduling: crate::account::SmartSchedulingConfig::default(),
+            quota_reset_window_weights: crate::account::ResetWindowWeights::default(),
             rotation_strategy: rotation_strategy.into(),
             model_mappings: Arc::new(model_mappings),
             min_codex_desktop_version,

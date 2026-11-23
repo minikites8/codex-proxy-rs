@@ -54,6 +54,7 @@ type CredentialLoadHook = dyn for<'a> Fn(
 pub(crate) struct MemoryAccountStore {
     pub(crate) peer_discovered: AtomicBool,
     accounts: Mutex<BTreeMap<ProviderAccountId, StoredAccount>>,
+    warmup_states: Mutex<BTreeMap<ProviderAccountId, gateway_core::account::QuotaWarmupState>>,
     catalogs: Mutex<
         BTreeMap<
             ProviderAccountId,
@@ -194,16 +195,16 @@ impl MemoryAccountStore {
             .map(|stored| stored.account.clone())
     }
 
-    pub(crate) fn set_quota_limits(
+    pub(crate) fn set_quota_settings(
         &self,
         id: &str,
-        limits: gateway_core::account::AccountQuotaLimits,
+        limits: gateway_core::account::AccountQuotaSettings,
     ) {
         let mut accounts = self.accounts.lock().unwrap();
         let stored = accounts
             .get_mut(&ProviderAccountId::new(id).unwrap())
             .unwrap();
-        stored.account = stored.account.clone().with_quota_limits(limits, false);
+        stored.account = stored.account.clone().with_quota_settings(limits, false);
     }
 
     pub(crate) fn enable_quota_credits(&self, id: &str) {
@@ -321,6 +322,56 @@ impl MemoryAccountStore {
 
 #[async_trait]
 impl ProviderAccountStore for MemoryAccountStore {
+    async fn load_quota_warmup_state(
+        &self,
+        account: &ProviderAccount,
+    ) -> Result<Option<gateway_core::account::QuotaWarmupState>, StoreError> {
+        let accounts = self.accounts.lock().unwrap();
+        if accounts
+            .get(account.id())
+            .is_none_or(|stored| stored.account.revision() != account.revision())
+        {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.warmup_states
+                .lock()
+                .unwrap()
+                .get(account.id())
+                .cloned()
+                .unwrap_or_default(),
+        ))
+    }
+
+    async fn compare_and_swap_quota_warmup_state(
+        &self,
+        update: gateway_core::account::QuotaWarmupStateUpdate<'_>,
+    ) -> Result<bool, StoreError> {
+        let accounts = self.accounts.lock().unwrap();
+        let Some(stored) = accounts.get(update.account.id()) else {
+            return Ok(false);
+        };
+        if stored.account.revision() != update.account.revision()
+            || !stored.account.enabled()
+            || stored.account.quota_settings() != update.account.quota_settings()
+            || stored.account.credential_state() != update.account.credential_state()
+            || stored.account.quota().access() != update.account.quota().access()
+            || stored.account.quota_paused() != update.account.quota_paused()
+            || stored.quota.as_ref().map(|quota| quota.observed_at)
+                != update.expected_quota_observed_at
+        {
+            return Ok(false);
+        }
+        let mut states = self.warmup_states.lock().unwrap();
+        let state = states.entry(update.account.id().clone()).or_default();
+        if state.version != update.expected_version {
+            return Ok(false);
+        }
+        state.version += 1;
+        state.data = update.data;
+        Ok(true)
+    }
+
     async fn load_account_catalogs(
         &self,
         provider: &ProviderKind,
@@ -545,6 +596,7 @@ impl ProviderAccountStore for MemoryAccountStore {
             expected_revision,
             profile,
             preserve_profile,
+            preserve_access_token_expiry,
             credential,
             has_refresh_token,
             access_token_expires_at,
@@ -558,6 +610,11 @@ impl ProviderAccountStore for MemoryAccountStore {
         if stored.account.revision() != expected_revision {
             return Ok(CredentialCasOutcome::Conflict);
         }
+        let access_token_expires_at = if preserve_access_token_expiry {
+            stored.account.access_token_expires_at()
+        } else {
+            access_token_expires_at
+        };
         let next = expected_revision
             .next()
             .map_err(|_| store_error(StoreErrorKind::Conflict))?;
@@ -665,7 +722,7 @@ impl ProviderAccountStore for MemoryAccountStore {
         }
         let current_version = stored.quota.as_ref().map(|quota| quota.observed_at);
         if observation.quota_pause.as_ref().is_some_and(|decision| {
-            &decision.limits != stored.account.quota_limits()
+            &decision.limits != stored.account.quota_settings()
                 || current_version == Some(observation.observed_at)
                 || decision
                     .merge_base
@@ -703,7 +760,7 @@ impl ProviderAccountStore for MemoryAccountStore {
         let paused = observation.quota_pause.as_ref().is_some_and(|v| v.paused);
         stored.quota = Some(observation);
         stored.account = rebuild_account(&stored.account, replacement)
-            .with_quota_limits(stored.account.quota_limits().clone(), paused);
+            .with_quota_settings(stored.account.quota_settings().clone(), paused);
         Ok(QuotaWriteOutcome::Updated)
     }
 
@@ -747,6 +804,32 @@ impl ProviderAccountStore for MemoryAccountStore {
             observation.state = change.state;
         }
         Ok(QuotaWriteOutcome::Updated)
+    }
+
+    async fn expire_access_token(
+        &self,
+        account: &ProviderAccount,
+        observed_at: SystemTime,
+    ) -> Result<bool, StoreError> {
+        let mut accounts = self.accounts.lock().expect("account store lock");
+        let Some(stored) = accounts.get_mut(account.id()) else {
+            return Ok(false);
+        };
+        if stored.account.revision() != account.revision()
+            || stored
+                .state_observed_at
+                .is_some_and(|current| current > observed_at)
+        {
+            return Ok(false);
+        }
+        let mut facts = AccountRebuild::preserving(&stored.account);
+        facts.access_token_expires_at = Some(
+            facts
+                .access_token_expires_at
+                .map_or(observed_at, |at| at.min(observed_at)),
+        );
+        stored.account = rebuild_account(&stored.account, facts);
+        Ok(true)
     }
 
     async fn apply_state_change(&self, change: AccountStateChange) -> Result<(), StoreError> {
@@ -911,7 +994,7 @@ fn rebuild_account(current: &ProviderAccount, rebuild: AccountRebuild) -> Provid
         rebuild.last_error_message,
     )
     .with_scheduling(current.concurrency_limit(), current.weight())
-    .with_quota_limits(current.quota_limits().clone(), current.quota_paused())
+    .with_quota_settings(current.quota_settings().clone(), current.quota_paused())
     .with_auto_use_quota_credits(current.auto_use_quota_credits())
     .with_refresh_schedule(rebuild.has_refresh_token, rebuild.next_refresh_at)
     .with_outbound_proxy(current.outbound_proxy().cloned())
@@ -957,6 +1040,7 @@ impl ProviderLeasePort for TestLeaseCoordinator {
                                 in_flight: 0,
                                 last_started_at: None,
                                 quota_reset_at: None,
+                                quota_reset_windows: None,
                                 quota_remaining_rank: None,
                                 cooldown: None,
                                 failure_rate_basis_points: None,
@@ -1364,6 +1448,39 @@ pub(crate) fn profile(account_id: &str) -> CodexAccountProfile {
     }
 }
 
+pub(crate) struct RequestProfileRuntimePolicy(
+    pub(crate) std::sync::Mutex<gateway_core::account::OpaqueProviderData>,
+);
+
+impl gateway_core::provider_ports::ProviderRuntimePolicyPort for RequestProfileRuntimePolicy {
+    fn load_request_profile<'a>(
+        &'a self,
+        provider: &'a ProviderKind,
+    ) -> futures::future::BoxFuture<
+        'a,
+        Result<
+            Option<gateway_core::account::OpaqueProviderData>,
+            gateway_core::provider_ports::ProviderStoreError,
+        >,
+    > {
+        assert_eq!(provider.as_str(), "openai");
+        let profile = self.0.lock().unwrap().clone();
+        Box::pin(async move { Ok(Some(profile)) })
+    }
+
+    fn load_refresh_policy(
+        &self,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<
+            gateway_core::provider_ports::ProviderRefreshPolicy,
+            gateway_core::provider_ports::ProviderStoreError,
+        >,
+    > {
+        Box::pin(async { crate::support::runtime_policy().load_refresh_policy().await })
+    }
+}
+
 pub(crate) struct StaticRuntimePolicy;
 
 impl ProviderRuntimePolicyPort for StaticRuntimePolicy {
@@ -1381,6 +1498,15 @@ impl ProviderRuntimePolicyPort for StaticRuntimePolicy {
 
 pub(crate) fn runtime_policy() -> Arc<dyn ProviderRuntimePolicyPort> {
     Arc::new(StaticRuntimePolicy)
+}
+
+pub(crate) fn fedramp_secret(access_token: &str) -> CodexOAuthSecret {
+    use base64::Engine as _;
+    let mut credential = secret(access_token);
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_is_fedramp":true}}"#);
+    credential.id_token = Some(format!("header.{claims}.signature").into());
+    credential
 }
 
 pub(crate) fn secret(access_token: &str) -> CodexOAuthSecret {

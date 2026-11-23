@@ -17,10 +17,10 @@ use crate::settings::{SettingsValues, compiled::CompiledSettings};
 use crate::validation::RoutingError;
 
 use super::{
-    AccountGroupId, ClientRoutingScope, ConfigRevision, FrozenAccountScope, ModelCapabilities,
-    ProviderCandidate, ProviderCatalogGeneration, ProviderCatalogPort, ProviderKind, ProviderModel,
-    PublicModelId, RoutingContext, RoutingGroupSnapshot, RoutingPlan, RuntimeAccount,
-    RuntimeAccountDirectory, UpstreamModelId,
+    AccountGroupId, ClientRoutingScope, ConfigRevision, DirectAccountModel, FrozenAccountScope,
+    ModelCapabilities, ProviderCandidate, ProviderCatalogGeneration, ProviderCatalogPort,
+    ProviderKind, ProviderModel, PublicModelId, RoutingContext, RoutingGroupSnapshot, RoutingPlan,
+    RuntimeAccount, RuntimeAccountDirectory, UpstreamModelId,
 };
 
 const MAXIMUM_SNAPSHOT_STABILITY_ATTEMPTS: usize = 4;
@@ -83,7 +83,9 @@ impl SnapshotClientPolicyFacts {
 /// Store 读取到的账号分组事实
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotAccountGroupFacts {
+    model_access: crate::account::AccountModelAccess,
     allow_image_generation: bool,
+    allow_subagents: bool,
     fast_mode: FastMode,
     id: AccountGroupId,
     name: String,
@@ -92,8 +94,20 @@ pub struct SnapshotAccountGroupFacts {
 
 impl SnapshotAccountGroupFacts {
     #[must_use]
+    pub fn with_model_access(mut self, model_access: crate::account::AccountModelAccess) -> Self {
+        self.model_access = model_access;
+        self
+    }
+
+    #[must_use]
     pub const fn with_image_generation(mut self, allowed: bool) -> Self {
         self.allow_image_generation = allowed;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_subagents(mut self, allowed: bool) -> Self {
+        self.allow_subagents = allowed;
         self
     }
 
@@ -106,10 +120,12 @@ impl SnapshotAccountGroupFacts {
     #[must_use]
     pub fn new(id: AccountGroupId, name: String, enabled: bool) -> Self {
         Self {
+            model_access: crate::account::AccountModelAccess::all(),
             id,
             name,
             enabled,
             allow_image_generation: true,
+            allow_subagents: true,
             fast_mode: FastMode::Default,
         }
     }
@@ -549,12 +565,24 @@ async fn compile_runtime_snapshot(
                 account.direct_authentication_kind().map(str::to_owned),
             );
     }
-    let account_directory = Arc::new(RuntimeAccountDirectory::new(accounts));
+    // 整份快照共享分组模型政策；默认规则无需为每个 Key 或成员复制
+    let group_model_access = groups
+        .values_mut()
+        .filter(|group| {
+            group.enabled
+                && group.model_access.mode() != crate::account::AccountModelAccessMode::All
+        })
+        .map(|group| (group.id.clone(), std::mem::take(&mut group.model_access)))
+        .collect();
+    let account_directory = Arc::new(
+        RuntimeAccountDirectory::new(accounts).with_group_model_access(group_model_access),
+    );
 
     let mut client_policies = Vec::with_capacity(facts.client_policies.len());
     for policy in facts.client_policies {
         let mut fast_mode = FastMode::Default;
         let mut allow_image_generation = true;
+        let mut allow_subagents = true;
         let account_scope = if policy.group_ids.is_empty() {
             FrozenAccountScope::new(
                 Arc::clone(&account_directory),
@@ -574,6 +602,7 @@ async fn compile_runtime_snapshot(
                 // 停用只影响选号，仍绑定的分组继续贡献请求策略
                 fast_mode = fast_mode.merge(group.fast_mode);
                 allow_image_generation &= group.allow_image_generation;
+                allow_subagents &= group.allow_subagents;
                 bound_groups.push(RoutingGroupSnapshot::new(
                     group.id.clone(),
                     group.name.clone(),
@@ -597,6 +626,7 @@ async fn compile_runtime_snapshot(
                 Arc::new(
                     account_scope
                         .with_image_generation(allow_image_generation)
+                        .with_subagents(allow_subagents)
                         .with_fast_mode(fast_mode)
                         .with_request_profiles(policy.request_profiles),
                 ),
@@ -967,6 +997,54 @@ impl RuntimeSnapshot {
             .collect()
     }
 
+    /// 分组编辑器使用成员账号的实际模型，可编辑已停用或已限制模型的分组
+    #[must_use]
+    pub fn upstream_models_for_group(&self, group: &AccountGroupId) -> Vec<UpstreamModelId> {
+        let mut models = BTreeSet::new();
+        for (account_id, account) in self.account_directory.accounts_in_group(group) {
+            let provider = account.provider_kind();
+            if !self.providers.contains(provider) {
+                continue;
+            }
+            let access = account.model_access();
+            if access.mode() == crate::account::AccountModelAccessMode::Allowlist {
+                // 原生图片、Search 和透传模型可能只有账号白名单明确声明了 ID
+                models.extend(
+                    access
+                        .models()
+                        .iter()
+                        .filter_map(|id| UpstreamModelId::new(id.clone()).ok()),
+                );
+            }
+            let sources = self.model_catalog_accounts.get(provider);
+            if let Some(catalog) = self.provider_models.get(provider) {
+                models.extend(
+                    catalog
+                        .keys()
+                        .filter(|model| {
+                            access.allows(model.as_str())
+                                && sources
+                                    .and_then(|sources| sources.get(model.as_str()))
+                                    .is_none_or(|sources| sources.contains(account_id))
+                        })
+                        .cloned(),
+                );
+            }
+            for contribution in self.contributed_models() {
+                if &contribution.provider == provider && contribution.accounts.contains(account_id)
+                {
+                    let target = self.mapped_model(contribution.id.as_str());
+                    if access.allows(&target)
+                        && let Ok(model) = UpstreamModelId::new(target)
+                    {
+                        models.insert(model);
+                    }
+                }
+            }
+        }
+        models.into_iter().collect()
+    }
+
     /// 合并冻结账号范围内实际存在 Provider 的公开模型
     #[must_use]
     pub fn public_models_for_scope(&self, scope: &FrozenAccountScope) -> Vec<PublicModelId> {
@@ -1210,51 +1288,29 @@ impl RuntimeSnapshot {
         account_scope: &FrozenAccountScope,
         context: &RoutingContext,
     ) -> BTreeSet<ProviderKind> {
-        account_scope
-            .provider_kinds()
-            .iter()
-            .filter(|provider| {
-                self.providers.contains(*provider)
-                    && context
-                        .required_provider
-                        .as_ref()
-                        .is_none_or(|required| required == *provider)
-                    && !context.blocked_providers.contains(*provider)
-            })
+        self.available_provider_kinds(account_scope, context)
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn available_provider_kinds<'a>(
+        &'a self,
+        account_scope: &'a FrozenAccountScope,
+        context: &'a RoutingContext,
+    ) -> impl Iterator<Item = &'a ProviderKind> {
+        account_scope.provider_kinds().iter().filter(|provider| {
+            self.providers.contains(*provider)
+                && context
+                    .required_provider
+                    .as_ref()
+                    .is_none_or(|required| required == *provider)
+                && !context.blocked_providers.contains(*provider)
+        })
     }
 
     #[must_use]
     pub fn min_codex_client_versions(&self) -> &CodexClientMinVersions {
         &self.settings.min_codex_client_versions
-    }
-
-    /// 管理探测固定上游目标，由 Provider 验证资格，不依赖客户端路由目录和模型映射
-    pub(crate) fn plan_diagnostic(
-        &self,
-        provider: &ProviderKind,
-        upstream_model: &UpstreamModelId,
-        operation: &Operation,
-    ) -> Result<RoutingPlan, RoutingError> {
-        if !self.providers.contains(provider) {
-            return Err(RoutingError::NoCapableProvider {
-                model: upstream_model.as_str().to_owned(),
-            });
-        }
-        let account_scope = self.all_account_scope();
-        let candidate = ProviderCandidate {
-            provider: provider.clone(),
-            upstream_model: Some(upstream_model.clone()),
-            model_presentation: self
-                .provider_model_presentations
-                .get(provider)
-                .and_then(|models| models.get(upstream_model))
-                .cloned(),
-            emulated_features: BTreeSet::new(),
-            account_scope: Arc::clone(&account_scope),
-        };
-        Ok(self.build_plan(operation, account_scope, vec![candidate]))
     }
 
     pub fn plan(
@@ -1264,6 +1320,101 @@ impl RuntimeSnapshot {
         account_scope: Arc<FrozenAccountScope>,
         context: &RoutingContext,
     ) -> Result<RoutingPlan, RoutingError> {
+        self.plan_inner(public_model, operation, account_scope, context, true, None)
+    }
+
+    /// 按实际目标分别校验目录、分组和账号。选中直连或常规路径后，重试沿用同一份计划。
+    pub fn plan_with_direct_account_model(
+        &self,
+        public_model: &PublicModelId,
+        operation: &Operation,
+        scope: Arc<FrozenAccountScope>,
+        context: &RoutingContext,
+        direct: DirectAccountModel<'_>,
+        uses_native_upstream: impl Fn(&ProviderAccountId) -> bool,
+    ) -> Result<RoutingPlan, RoutingError> {
+        let DirectAccountModel {
+            provider,
+            model: target,
+            continuation_owner,
+        } = direct;
+        if self.model_alias(public_model.as_str()).is_some()
+            || self
+                .settings
+                .values
+                .model_mappings
+                .contains_key(public_model.as_str())
+        {
+            return self.plan(public_model, operation, scope, context);
+        }
+        // 自动替换必须有原生目录依据；未替换的账号仍使用普通请求的路由合同。
+        let sources = self
+            .model_catalog_accounts
+            .get(provider)
+            .and_then(|models| models.get(target.as_str()));
+        let direct_accounts = scope
+            .allowed_account_ids()
+            .filter(|id| {
+                scope.directory().account(id).is_some_and(|account| {
+                    account.provider_kind() == provider && account.is_direct_account()
+                }) && scope.allows_model(id, target.as_str())
+                    && sources.is_none_or(|accounts| accounts.contains(*id))
+                    && uses_native_upstream(id)
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        // 原生续接先用原账号，容量恢复仍可在同模型的授权账号间换号
+        if !direct_accounts.is_empty()
+            && continuation_owner.is_none_or(|owner| direct_accounts.contains(owner))
+            && let Ok(plan) = self.plan_inner(
+                public_model,
+                operation,
+                Arc::new(
+                    scope.restricted_to(&BTreeSet::from([provider.clone()]), &direct_accounts),
+                ),
+                context,
+                true,
+                Some(target),
+            )
+        {
+            return Ok(plan);
+        }
+        // 只有尚未开始任何 attempt 的请求才可保留原模型；两个模型从不进入同一重试计划。
+        self.plan(public_model, operation, scope, context)
+    }
+
+    /// 管理探测已固定目标账号，不使用数据面 Key 的账号模型政策裁决探测资格
+    pub(crate) fn plan_diagnostic(
+        &self,
+        public_model: &PublicModelId,
+        operation: &Operation,
+        context: &RoutingContext,
+    ) -> Result<RoutingPlan, RoutingError> {
+        // 探测没有 Client Key，沿用同一发布快照的全局画像
+        let scope = self
+            .all_account_scope()
+            .as_ref()
+            .clone()
+            .with_request_profiles(self.settings().request_profiles().clone());
+        self.plan_inner(
+            public_model,
+            operation,
+            Arc::new(scope),
+            context,
+            false,
+            None,
+        )
+    }
+
+    fn plan_inner(
+        &self,
+        public_model: &PublicModelId,
+        operation: &Operation,
+        account_scope: Arc<FrozenAccountScope>,
+        context: &RoutingContext,
+        enforce_account_model_policy: bool,
+        direct_model: Option<&UpstreamModelId>,
+    ) -> Result<RoutingPlan, RoutingError> {
         let requirements = operation.capability_requirements();
         let mut candidates = Vec::new();
 
@@ -1272,19 +1423,28 @@ impl RuntimeSnapshot {
         }
 
         let requested_model = public_model.as_str();
-        let mapped_model = self.mapped_model(requested_model);
-        let upstream_model = if self
-            .settings
-            .values
-            .model_mappings
-            .contains_key(requested_model)
-            || self.model_alias(requested_model).is_some()
-        {
-            UpstreamModelId::new(mapped_model)
+        let upstream_model = if let Some(direct) = direct_model {
+            direct.clone()
         } else {
-            UpstreamModelId::from_client_wire(mapped_model)
+            let mapped_model = self.mapped_model(requested_model);
+            if self
+                .settings
+                .values
+                .model_mappings
+                .contains_key(requested_model)
+                || self.model_alias(requested_model).is_some()
+            {
+                UpstreamModelId::new(mapped_model)
+            } else {
+                UpstreamModelId::from_client_wire(mapped_model)
+            }
+            .map_err(|_| RoutingError::InvalidIdentifier)?
+        };
+        if enforce_account_model_policy
+            && account_scope.groups_deny_model(Some(upstream_model.as_str()))
+        {
+            return Err(RoutingError::GroupModelDenied);
         }
-        .map_err(|_| RoutingError::InvalidIdentifier)?;
         // 归属先于账号范围、能力与路由约束判定，原 Provider 被排除不能变成跨平台透传
         let known_model = self.is_known_upstream_model(&upstream_model)
             || self
@@ -1300,9 +1460,10 @@ impl RuntimeSnapshot {
             if !self.providers.contains(provider) {
                 continue;
             }
-            if self
-                .model_alias(public_model.as_str())
-                .is_some_and(|alias| &alias.provider != provider)
+            if direct_model.is_none()
+                && self
+                    .model_alias(public_model.as_str())
+                    .is_some_and(|alias| &alias.provider != provider)
             {
                 continue;
             }
@@ -1314,18 +1475,28 @@ impl RuntimeSnapshot {
             {
                 continue;
             }
-            // 强制 Provider 路由也不能扩大 Key 授权
-            if !account_scope.allows_provider_model(provider, upstream_model.as_str()) {
+            // 强制 Provider 路由也不能扩大 Key 授权；管理诊断的目标账号由探测入口固定
+            if enforce_account_model_policy
+                && !account_scope.allows_provider_model(provider, upstream_model.as_str())
+            {
                 continue;
             }
             let capabilities = self
                 .provider_models
                 .get(provider)
                 .and_then(|models| models.get(&upstream_model));
+            // 直连模型需要原生能力，不能借用插件为同名模型声明的账号与能力。
+            if direct_model.is_some() && capabilities.is_none() {
+                continue;
+            }
             let contributions: Vec<_> = self
                 .contributed_models()
                 .iter()
-                .filter(|model| &model.provider == provider && &model.id == public_model)
+                .filter(|model| {
+                    direct_model.is_none()
+                        && &model.provider == provider
+                        && &model.id == public_model
+                })
                 .collect();
             let mut candidate_scope = Arc::clone(&account_scope);
             let emulated_features = if contributions.is_empty() {
@@ -1382,17 +1553,8 @@ impl RuntimeSnapshot {
                 native.unwrap_or_default()
             };
             candidates.push(ProviderCandidate {
+                requires_direct_authentication: direct_model.is_some(),
                 provider: provider.clone(),
-                model_presentation: self
-                    .provider_model_presentations
-                    .get(provider)
-                    .and_then(|models| models.get(&upstream_model))
-                    .cloned()
-                    .or_else(|| {
-                        contributions
-                            .first()
-                            .map(|model| model.presentation.clone())
-                    }),
                 upstream_model: Some(upstream_model.clone()),
                 emulated_features,
                 account_scope: candidate_scope,
@@ -1425,22 +1587,14 @@ impl RuntimeSnapshot {
             });
         }
 
-        Ok(self.build_plan(operation, account_scope, candidates))
-    }
-
-    fn build_plan(
-        &self,
-        operation: &Operation,
-        account_scope: Arc<FrozenAccountScope>,
-        candidates: Vec<ProviderCandidate>,
-    ) -> RoutingPlan {
-        RoutingPlan {
+        Ok(RoutingPlan {
             request_body_limit: self.responses_max_decompressed_body_bytes(),
             max_retry_after: std::time::Duration::from_secs(u64::from(
                 self.settings.values.max_retry_after_seconds,
             )),
             config_revision: self.revision,
             pricing: Arc::clone(&self.settings.values.pricing),
+            openai_request_country: self.settings.values.openai_request_country().clone(),
             request_location: self.settings.request_location.clone(),
             privacy: self.settings.privacy.clone(),
             account_error_protection: Arc::clone(&self.settings.account_error_protection),
@@ -1454,7 +1608,7 @@ impl RuntimeSnapshot {
                 .expect("constant request attempt limit is non-zero"),
             account_scope,
             candidates: Arc::from(candidates),
-        }
+        })
     }
 
     /// 为 Provider 自有端点冻结请求计划
@@ -1478,6 +1632,12 @@ impl RuntimeSnapshot {
                 .as_ref()
                 .is_none_or(|required| required == provider)
             && !context.blocked_providers.contains(provider);
+        if available
+            && upstream_model
+                .is_some_and(|model| account_scope.groups_deny_model(Some(model.as_str())))
+        {
+            return Err(RoutingError::GroupModelDenied);
+        }
         if !available
             || upstream_model
                 .is_some_and(|model| !account_scope.allows_provider_model(provider, model.as_str()))
@@ -1512,18 +1672,33 @@ impl RuntimeSnapshot {
             });
         }
         let candidate = ProviderCandidate {
+            requires_direct_authentication: false,
             provider: provider.clone(),
-            model_presentation: upstream_model
-                .and_then(|model| {
-                    self.provider_model_presentations
-                        .get(provider)
-                        .and_then(|models| models.get(model))
-                })
-                .cloned(),
             upstream_model: upstream_model.cloned(),
             emulated_features: BTreeSet::new(),
             account_scope: Arc::clone(&account_scope),
         };
-        Ok(self.build_plan(operation, account_scope, vec![candidate]))
+        Ok(RoutingPlan {
+            request_body_limit: self.responses_max_decompressed_body_bytes(),
+            max_retry_after: std::time::Duration::from_secs(u64::from(
+                self.settings.values.max_retry_after_seconds,
+            )),
+            config_revision: self.revision,
+            pricing: Arc::clone(&self.settings.values.pricing),
+            openai_request_country: self.settings.values.openai_request_country().clone(),
+            request_location: self.settings.request_location.clone(),
+            privacy: self.settings.privacy.clone(),
+            account_error_protection: Arc::clone(&self.settings.account_error_protection),
+            account_error_protection_revision: self
+                .settings
+                .values
+                .account_error_protection_revision,
+            account_selection_policy: self.settings.account_selection_policy,
+            operation: operation.kind(),
+            max_attempts: NonZeroU32::new(super::MAX_REQUEST_ATTEMPTS)
+                .expect("constant request attempt limit is non-zero"),
+            account_scope,
+            candidates: Arc::from([candidate]),
+        })
     }
 }

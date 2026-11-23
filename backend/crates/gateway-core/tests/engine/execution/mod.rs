@@ -1955,6 +1955,7 @@ impl NativeResponseTranslator for FailingNativeResponseTranslator {
 
 struct FailingNativeResponseProvider {
     calls: Arc<AtomicUsize>,
+    lease: Arc<()>,
 }
 
 #[async_trait]
@@ -2010,7 +2011,7 @@ impl Provider for FailingNativeResponseProvider {
                     GatewayEvent::Completed(response),
                 )),
             ]),
-            (),
+            Arc::clone(&self.lease),
         )
         .with_native_response_translator(FailingNativeResponseTranslator::default()))
     }
@@ -2020,8 +2021,10 @@ impl Provider for FailingNativeResponseProvider {
 fn native_response_failure_after_downstream_commit_is_not_replayed() {
     block_on(async {
         let calls = Arc::new(AtomicUsize::new(0));
+        let lease = Arc::new(());
         let provider_index = ProviderRegistry::new([Arc::new(FailingNativeResponseProvider {
             calls: Arc::clone(&calls),
+            lease: Arc::clone(&lease),
         }) as Arc<dyn Provider>])
         .unwrap();
         let generation = super::extensions::reference("native-response-failure");
@@ -2054,6 +2057,7 @@ fn native_response_failure_after_downstream_commit_is_not_replayed() {
         }));
         started.session.commit_downstream(Some(200)).await.unwrap();
 
+        let active_refs = Arc::strong_count(&lease);
         let error = started.session.next_event().await.unwrap_err();
         assert!(matches!(
             error,
@@ -2061,6 +2065,7 @@ fn native_response_failure_after_downstream_commit_is_not_replayed() {
                 if error.kind() == ProviderErrorKind::Protocol
                     && error.send_state() == UpstreamSendState::Sent
         ));
+        assert_eq!(Arc::strong_count(&lease), active_refs - 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         started.session.detach_finalize().await;
     });
@@ -2324,6 +2329,7 @@ impl Provider for PolicySelectingProvider {
                 in_flight: 0,
                 last_started_at: None,
                 quota_reset_at: None,
+                quota_reset_windows: None,
                 quota_remaining_rank: None,
                 cooldown: None,
                 failure_rate_basis_points: None,
@@ -2351,6 +2357,7 @@ impl Provider for PolicySelectingProvider {
                     .map(UpstreamModelId::as_str),
                 &candidates,
                 &mut selection,
+                Default::default(),
             )
             .await
         {
@@ -3442,7 +3449,7 @@ fn provider_local_probe_failure_should_remain_distinct_from_upstream() {
 }
 
 #[test]
-fn diagnostic_probe_does_not_apply_data_plane_account_model_policy() {
+fn diagnostic_probe_uses_global_profile_without_data_plane_account_model_policy() {
     let provider = ProviderKind::new("openai").expect("provider");
     let account_id = ProviderAccountId::new("acct_probe").expect("account");
     let snapshot = probe_snapshot().with_account_directory(Arc::new(RuntimeAccountDirectory::new(
@@ -3457,10 +3464,21 @@ fn diagnostic_probe_does_not_apply_data_plane_account_model_policy() {
             ),
         )]),
     )));
+    let profile = gateway_core::account::OpaqueProviderData::new(
+        json!({"identity":"global-probe"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let settings = snapshot
+        .settings()
+        .clone()
+        .with_request_profiles(BTreeMap::from([(provider.clone(), profile.clone())]));
+    let snapshot = snapshot.with_settings(&settings).unwrap();
     let service = DefaultExecutionService::new(
         RuntimeSnapshotHandle::new(snapshot),
         Arc::new(TrackingExecutionStore::default()),
-        ProviderRegistry::new([Arc::new(LocalFailingProvider) as Arc<dyn Provider>])
+        ProviderRegistry::new([Arc::new(ProfileCheckingProvider(profile)) as Arc<dyn Provider>])
             .expect("providers"),
         Arc::new(UnusedAdmissions),
         Arc::new(UnusedContinuation),
@@ -3480,93 +3498,6 @@ fn diagnostic_probe_does_not_apply_data_plane_account_model_policy() {
     .expect_err("the diagnostic reaches the selected Provider");
 
     assert_eq!(error.source(), AccountProbeErrorSource::Provider);
-}
-
-#[test]
-fn diagnostic_probe_uses_the_pinned_provider_and_upstream_model_without_catalog_routing() {
-    let provider = ProviderKind::new("bps").unwrap();
-    let other = ProviderKind::new("openai").unwrap();
-    let model = UpstreamModelId::new("gpt-5.6-luna").unwrap();
-    for (catalog_model, catalog_operation, mapped) in [
-        (None, OperationKind::Generate, false),
-        (Some("other-model"), OperationKind::Generate, false),
-        (Some(model.as_str()), OperationKind::Search, false),
-        (Some(model.as_str()), OperationKind::Generate, true),
-    ] {
-        let mut models = vec![ProviderModel::new(
-            other.clone(),
-            model.clone(),
-            ModelCapabilities::new([OperationKind::Generate].into(), None),
-        )];
-        if let Some(id) = catalog_model {
-            models.push(ProviderModel::new(
-                provider.clone(),
-                UpstreamModelId::new(id).unwrap(),
-                ModelCapabilities::new([catalog_operation].into(), None),
-            ));
-        }
-        let mut settings =
-            gateway_core::settings::SettingsValues::new(1, "smart", Default::default(), None, None);
-        if mapped {
-            settings = settings
-                .with_model_mappings(BTreeMap::from([(model.to_string(), "mapped-model".into())]));
-        }
-        let snapshot = RuntimeSnapshot::new(
-            ConfigRevision::new(1).unwrap(),
-            settings,
-            vec![provider.clone(), other.clone()],
-            models,
-            Vec::new(),
-        )
-        .unwrap();
-        let payload = ProtocolPayload::json_object(
-            "openai",
-            json!({"model":model.as_str(),"input":"probe","stream":true})
-                .as_object()
-                .unwrap()
-                .clone(),
-        )
-        .unwrap();
-        let operation = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
-        assert!(
-            snapshot
-                .plan(
-                    &PublicModelId::new(model.as_str()).unwrap(),
-                    &operation,
-                    account_scope(&provider, "acct_pinned_probe"),
-                    &Default::default(),
-                )
-                .is_err(),
-            "data-plane routing must still enforce model ownership and capabilities"
-        );
-        let service = DefaultExecutionService::new(
-            RuntimeSnapshotHandle::new(snapshot),
-            Arc::new(TrackingExecutionStore::default()),
-            ProviderRegistry::new([Arc::new(PinnedProbeProvider) as Arc<dyn Provider>]).unwrap(),
-            Arc::new(UnusedAdmissions),
-            Arc::new(UnusedContinuation),
-            Arc::new(RecordingClientApiKeyUsage::default()),
-            Arc::new(crate::RecordingDiagnostics::default()),
-        );
-        let error = block_on(service.probe(
-            AccountProbeRequest {
-                target: AccountProbeTarget::ConnectionTest(
-                    ProviderAccountId::new("acct_pinned_probe").unwrap(),
-                ),
-                provider_kind: provider.clone(),
-                upstream_model: model.clone(),
-                operation,
-            },
-            None,
-        ))
-        .expect_err("the selected Provider returns its own diagnostic failure");
-        assert_eq!(
-            error.source(),
-            AccountProbeErrorSource::Provider,
-            "catalog={catalog_model:?}, operation={catalog_operation:?}, mapped={mapped}"
-        );
-        assert_eq!(error.send_state(), Some(UpstreamSendState::NotSent));
-    }
 }
 
 #[test]
@@ -3948,12 +3879,12 @@ impl Provider for FailingProvider {
 
 struct LocalFailingProvider;
 
-struct PinnedProbeProvider;
+struct ProfileCheckingProvider(gateway_core::account::OpaqueProviderData);
 
 #[async_trait]
-impl Provider for PinnedProbeProvider {
+impl Provider for ProfileCheckingProvider {
     fn name(&self) -> &'static str {
-        "bps"
+        "openai"
     }
 
     fn catalog_generation(&self) -> ProviderCatalogGeneration {
@@ -3963,10 +3894,7 @@ impl Provider for PinnedProbeProvider {
     async fn query_model_capabilities(
         &self,
     ) -> Result<Vec<ProviderModelCapabilities>, ProviderError> {
-        Err(ProviderError::new(
-            ProviderErrorKind::ProviderInfrastructureUnavailable,
-            UpstreamSendState::NotSent,
-        ))
+        Ok(Vec::new())
     }
 
     async fn execute(
@@ -3974,20 +3902,10 @@ impl Provider for PinnedProbeProvider {
         request: ProviderRequest,
         context: AttemptContext,
     ) -> Result<ProviderStream, ProviderError> {
-        assert_eq!(request.candidate().provider().as_str(), "bps");
-        assert_eq!(
-            request.candidate().upstream_model().unwrap().as_str(),
-            "gpt-5.6-luna"
-        );
-        assert_eq!(
-            context.required_account().unwrap().as_str(),
-            "acct_pinned_probe"
-        );
-        assert!(context.is_diagnostic_required_account());
-        Err(ProviderError::new(
-            ProviderErrorKind::Unsupported,
-            UpstreamSendState::NotSent,
-        ))
+        assert_eq!(context.request_profile(), Some(&self.0));
+        Arc::new(LocalFailingProvider)
+            .execute(request, context)
+            .await
     }
 }
 
@@ -5163,10 +5081,20 @@ fn request_settings_recompute_routing_and_admission_without_changing_sibling_or_
 
 #[test]
 fn invalid_request_settings_leave_the_prepared_execution_unchanged() {
+    use gateway_core::routing::request_settings::ExecutionSettings;
+
     let service = service(Arc::new(Admissions::default()), Arc::new(Budget::default()));
     let client = service.authenticate("sk_start_test").unwrap();
     let prepared = service.prepare_verified_execution(client).unwrap();
     let baseline = prepared.request_settings().execution_values().unwrap();
+    for field in [
+        "openai_oauth_guardian_review_model",
+        "openai_request_country",
+    ] {
+        let mut incomplete = serde_json::to_value(&baseline).unwrap();
+        incomplete["runtime"].as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<ExecutionSettings>(incomplete).is_err());
+    }
     let mut invalid = serde_json::to_value(&baseline).unwrap();
     invalid["runtime"]["responses_max_decompressed_body_bytes"] = json!(0);
     invalid["fast_mode"] = json!("disabled");

@@ -112,6 +112,18 @@ impl ProxyStore for Fixture {
         unreachable!()
     }
 
+    async fn find_by_url(
+        &self,
+        proxy: &gateway_core::account::OutboundProxy,
+    ) -> AdminStoreResult<Option<ProxyRecord>> {
+        Ok(self
+            .proxy
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.proxy.expose_url() == proxy.expose_url())
+            .cloned())
+    }
     async fn get(&self, id: &str) -> AdminStoreResult<ProxyRecord> {
         self.proxy
             .lock()

@@ -60,6 +60,12 @@ impl gateway_admin::ports::proxy::ProxyStore for TestPluginPorts {
         Err(unavailable())
     }
 
+    async fn find_by_url(
+        &self,
+        _: &gateway_core::account::OutboundProxy,
+    ) -> AdminStoreResult<Option<gateway_admin::model::proxies::ProxyRecord>> {
+        Err(unavailable())
+    }
     async fn get(&self, _: &str) -> AdminStoreResult<gateway_admin::model::proxies::ProxyRecord> {
         Err(unavailable())
     }

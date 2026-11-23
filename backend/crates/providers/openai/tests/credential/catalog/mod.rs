@@ -12,7 +12,8 @@ use gateway_core::routing::{
 };
 use provider_openai::OFFICIAL_CODEX_BASE_URL;
 use provider_openai::credential::{
-    CodexCredentialCatalogError, CodexCredentialCatalogService, ImportCodexOAuthCredential,
+    CodexCredentialCatalogError, CodexCredentialCatalogService, CredentialRepositoryError,
+    ImportCodexOAuthCredential,
 };
 use provider_openai::transport::profile::{CodexWireProfile, CodexWireProfileState};
 use wiremock::matchers::{header, method, path, query_param};
@@ -22,6 +23,82 @@ use crate::support::{MemoryAccountStore, catalog_cache, profile, secret};
 
 const OFFICIAL_FIXTURE: &[u8] =
     include_bytes!("../../transport/fixtures/official_models_snapshot.json");
+
+#[tokio::test]
+async fn discovery_refresh_and_export_use_the_current_global_profile() {
+    use gateway_core::account::OpaqueProviderData;
+    use serde_json::json;
+
+    let document =
+        |value: serde_json::Value| OpaqueProviderData::new(value.as_object().unwrap().clone());
+    let fixed = |version| {
+        document(
+            json!({"client":"cli","platform":"macos","versionMode":"fixed","codexVersion":version}),
+        )
+    };
+    let store = Arc::new(MemoryAccountStore::default());
+    let first = seed_account(&store, "acct_profile_a").await;
+    let second = seed_account(&store, "acct_profile_b").await;
+    let server = MockServer::start().await;
+    for (version, originator, count) in [
+        ("0.169.0", "codex_cli_rs", 2),
+        ("0.170.0", "codex_cli_rs", 1),
+        ("0.171.0", "catalog-test", 1),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/codex/models"))
+            .and(query_param("client_version", version))
+            .and(header("version", version))
+            .and(header("originator", originator))
+            .and(move |request: &Request| request.headers.get("user-agent").and_then(|v| v.to_str().ok()).is_some_and(|ua| ua.starts_with(&format!("{originator}/{version}"))))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models":[{"slug":format!("model-{version}"),"display_name":"Native","future_field":true}]})))
+            .expect(count).mount(&server).await;
+    }
+    let policy = Arc::new(crate::support::RequestProfileRuntimePolicy(
+        std::sync::Mutex::new(fixed("0.169.0")),
+    ));
+    let baseline = wire_profile();
+    let service = CodexCredentialCatalogService::new(
+        store.repository(),
+        baseline.clone(),
+        reqwest::Client::builder().no_proxy().build().unwrap(),
+        server.uri(),
+        catalog_cache(),
+        policy.clone(),
+    );
+    service.refresh_catalogs().await.unwrap();
+    for account in [&first, &second] {
+        assert_eq!(
+            service.cached_account_models(account).unwrap().unwrap(),
+            ["model-0.169.0"]
+        );
+    }
+    *policy.0.lock().unwrap() = fixed("0.170.0");
+    assert_eq!(
+        service
+            .refresh_account_catalog(first.id())
+            .await
+            .unwrap()
+            .models(),
+        ["model-0.170.0"]
+    );
+    *policy.0.lock().unwrap() = document(
+        json!({"mode":"custom","userAgent":"catalog-test/0.171.0","originator":"catalog-test","codexVersion":"0.171.0"}),
+    );
+    let (models, _) = service.account_catalog_documents(&first).await.unwrap();
+    assert_eq!(models[0].request_model().as_str(), "model-0.171.0");
+    assert_eq!(baseline.snapshot().codex_version, "0.144.0");
+
+    *policy.0.lock().unwrap() = document(json!({"mode":"custom","userAgent":"invalid"}));
+    assert!(matches!(
+        service.refresh_account_catalog(first.id()).await,
+        Err(CodexCredentialCatalogError::Profile(_))
+    ));
+    assert_eq!(
+        service.cached_account_models(&first).unwrap().unwrap(),
+        ["model-0.170.0"]
+    );
+}
 
 struct ReplacingCatalogResponder {
     calls: Arc<AtomicUsize>,
@@ -95,6 +172,7 @@ fn service_with_catalog_cache(
             .expect("client"),
         base_url,
         catalog_cache,
+        crate::support::runtime_policy(),
     )
 }
 
@@ -251,10 +329,61 @@ async fn client_catalog_cache_does_not_survive_credential_rotation() {
         .await
         .expect("rotate");
     assert!(service.client_model_catalog(&scope).await.is_err());
+    assert!(matches!(
+        service.account_catalog_documents(&account).await,
+        Err(CodexCredentialCatalogError::Credential(
+            CredentialRepositoryError::RevisionConflict(_)
+        ))
+    ));
     service.refresh_catalogs().await.unwrap();
     let second = service.client_model_catalog(&scope).await.expect("new");
     assert_ne!(first, second);
     server.verify().await;
+}
+
+#[tokio::test]
+async fn catalog_refresh_preserves_the_store_cause_for_diagnostics() {
+    use gateway_core::error::{ErrorDetails, ErrorSource};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    store.fail_provider_listing();
+    let error = service(&store).refresh_catalogs().await.unwrap_err();
+    assert!(matches!(
+        error,
+        CodexCredentialCatalogError::Credential(CredentialRepositoryError::Store(_))
+    ));
+    assert!(!error.to_string().contains("PRIVATE_DATABASE_CAUSE"));
+    let details = ErrorDetails::capture(Some(&ErrorSource::new(error)), None, false).unwrap();
+    assert!(details.as_str().contains("PRIVATE_DATABASE_CAUSE"));
+}
+
+#[tokio::test]
+async fn admin_model_catalog_reports_conflicts_and_store_outages_before_querying_upstream() {
+    use gateway_admin::ports::provider::ProviderAdminErrorKind;
+    use gateway_core::error::{StoreError, StoreErrorKind};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let account = seed_account(&store, "acct_catalog_errors").await;
+    let server = MockServer::start().await;
+    let bundle = crate::admin::initialized_test_bundle(Arc::clone(&store), server.uri()).await;
+    for (store_kind, admin_kind) in [
+        (StoreErrorKind::Conflict, ProviderAdminErrorKind::Conflict),
+        (
+            StoreErrorKind::Unavailable,
+            ProviderAdminErrorKind::Unavailable,
+        ),
+    ] {
+        store.on_credential_load(Arc::new(move |_, _, _| {
+            Box::pin(async move { Err(StoreError::new(store_kind)) })
+        }));
+        let error = bundle
+            .admin_provider()
+            .models(account.id(), true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), admin_kind);
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -659,6 +788,108 @@ async fn invalidation_queues_background_refresh_without_an_upstream_etag() {
         .is_err(),
         "duplicate invalidations should share one pending refresh"
     );
+}
+
+#[tokio::test]
+async fn matching_etag_renews_only_its_account_until_the_next_change_or_expiry() {
+    use gateway_core::account::AccountCatalogObservation;
+    use std::time::{Duration, SystemTime};
+
+    let store = Arc::new(MemoryAccountStore::default());
+    let active = seed_account(&store, "acct_active").await;
+    let idle = seed_account(&store, "acct_idle").await;
+    let document = [&[0_u8][..], OFFICIAL_FIXTURE].concat();
+    let old_tag = r#""v1""#;
+    let new_tag = r#""v2""#;
+    let observed_at = SystemTime::now() - Duration::from_mins(61);
+    for account in [&active, &idle] {
+        assert!(
+            store
+                .save_account_catalog(
+                    &AccountCatalogObservation {
+                        account_id: account.id().clone(),
+                        revision: account.revision(),
+                        plan: account.plan_type().map(str::to_owned),
+                        observed_at,
+                        etag: Some(old_tag.to_owned()),
+                    },
+                    &document
+                )
+                .await
+                .unwrap()
+        );
+    }
+    let server = MockServer::start().await;
+    for account in [&active, &idle] {
+        Mock::given(method("GET"))
+            .and(path("/codex/models"))
+            .and(header(
+                "chatgpt-account-id",
+                format!("chatgpt-{}", account.id()),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", old_tag)
+                    .set_body_raw(OFFICIAL_FIXTURE, "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let service = service_with_catalog_cache(&store, server.uri(), catalog_cache());
+    service.restore().await.unwrap();
+    assert!(!service.observe_response_etag(&active, old_tag).unwrap());
+    service.refresh_catalogs().await.unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers["chatgpt-account-id"],
+        "chatgpt-acct_idle"
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(59)).await;
+    service.refresh_catalogs().await.unwrap();
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    tokio::time::advance(Duration::from_mins(1)).await;
+    tokio::time::resume();
+    service.refresh_catalogs().await.unwrap();
+    server.verify().await;
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .and(header("chatgpt-account-id", "chatgpt-acct_active"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("etag", new_tag)
+                .set_body_json(
+                    serde_json::json!({"models":[{"slug":"active-only","display_name":"Active"}]}),
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(!service.observe_response_etag(&active, old_tag).unwrap());
+    assert!(
+        service
+            .observe_response_etag(&active, "change-hint")
+            .unwrap()
+    );
+    assert!(!service.observe_response_etag(&active, old_tag).unwrap());
+    service.refresh_catalogs().await.unwrap();
+    assert!(
+        !service
+            .observe_response_etag(&active, "change-hint")
+            .unwrap()
+    );
+    assert!(!service.observe_response_etag(&active, new_tag).unwrap());
+    service.refresh_catalogs().await.unwrap();
+    assert_eq!(
+        service.cached_account_models(&active).unwrap().unwrap(),
+        ["active-only"]
+    );
+    server.verify().await;
 }
 
 #[tokio::test]

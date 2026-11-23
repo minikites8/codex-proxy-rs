@@ -241,7 +241,7 @@ impl BpsProvider {
                 .filter(|window| window.limit_id.as_deref() == Some("codex"))
                 .any(|window| {
                     account
-                        .quota_limits()
+                        .quota_settings()
                         .reached(&window.key, window.used_percent)
                 });
             let known = view.windows.iter().any(|window| {
@@ -292,16 +292,20 @@ impl BpsProvider {
                     merge_base: Some(QuotaMergeBase {
                         observed_at: previous.as_ref().map(|value| value.observed_at),
                     }),
-                    limits: account.quota_limits().clone(),
+                    limits: account.quota_settings().clone(),
                     paused: paused
                         || (account.quota_paused()
-                            && !account.quota_limits().keys().all(|key| {
-                                view.windows.iter().any(|window| {
-                                    window.limit_id.as_deref() == Some("codex")
-                                        && window.key == key
-                                        && window.used_percent.is_some()
-                                })
-                            })),
+                            && !account
+                                .quota_settings()
+                                .iter()
+                                .filter(|(_, bucket)| bucket.limit_percent.is_some())
+                                .all(|(key, _)| {
+                                    view.windows.iter().any(|window| {
+                                        window.limit_id.as_deref() == Some("codex")
+                                            && window.key == key
+                                            && window.used_percent.is_some()
+                                    })
+                                })),
                 }),
             };
             match self

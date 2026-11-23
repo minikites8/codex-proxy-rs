@@ -19,7 +19,6 @@ use crate::openai::generation::{
 };
 
 const OPENAI_SUBAGENT_KEY: &str = "x-openai-subagent";
-const CODEX_TURN_METADATA_KEY: &str = "x-codex-turn-metadata";
 const PASSTHROUGH_HEADERS_CONTEXT_KEY: &str = "opaque_request_headers";
 const DOWNSTREAM_WEBSOCKET_CONNECTION_ID_CONTEXT_KEY: &str = "downstream_websocket_connection_id";
 
@@ -34,11 +33,11 @@ pub(super) enum RequestDecodeSource {
 
 #[derive(Clone, Default)]
 pub struct OpenAiRequestHeaders {
+    guardian: Option<String>,
+    ambiguous_guardian_headers: bool,
     turn_state: Option<String>,
     turn_metadata: Option<String>,
-    beta_features: Option<String>,
     version: Option<String>,
-    include_timing_metrics: Option<String>,
     codex_window_id: Option<String>,
     parent_thread_id: Option<String>,
     downstream_websocket_connection_id: Option<String>,
@@ -60,11 +59,20 @@ impl OpenAiRequestHeaders {
     #[must_use]
     pub fn from_headers(headers: &HeaderMap) -> Self {
         Self {
+            guardian: header_string(headers, "x-codex-guardian"),
+            ambiguous_guardian_headers: [
+                "x-codex-guardian",
+                OPENAI_SUBAGENT_KEY,
+                "x-codex-turn-metadata",
+            ]
+            .into_iter()
+            .any(|name| {
+                let mut values = headers.get_all(name).iter();
+                values.next().is_some_and(|v| v.to_str().is_err()) || values.next().is_some()
+            }),
             turn_state: header_string(headers, "x-codex-turn-state"),
             turn_metadata: header_string(headers, "x-codex-turn-metadata"),
-            beta_features: header_string(headers, "x-codex-beta-features"),
             version: header_string(headers, "version"),
-            include_timing_metrics: header_string(headers, "x-responsesapi-include-timing-metrics"),
             codex_window_id: header_string(headers, "x-codex-window-id"),
             parent_thread_id: header_string(headers, "x-codex-parent-thread-id"),
             downstream_websocket_connection_id: None,
@@ -92,7 +100,46 @@ impl OpenAiRequestHeaders {
         self
     }
 
-    fn apply_subagent(&self, body: &mut Map<String, Value>) {
+    fn apply_subagent(
+        &self,
+        body: &mut Map<String, Value>,
+        context: &mut Map<String, Value>,
+        source: RequestDecodeSource,
+    ) {
+        if matches!(source, RequestDecodeSource::WebSocketFrame)
+            && let Some(frame_agent) = body
+                .get("client_metadata")
+                .and_then(|m| m.get(OPENAI_SUBAGENT_KEY))
+                .and_then(Value::as_str)
+            && (frame_agent == "guardian"
+                || self.subagent.as_deref() == Some("guardian")
+                || self.guardian.is_some())
+        {
+            // 帧内声明优先；旧 opening 的不透明副本也不能在 Provider 再度覆盖
+            let stale_subagent = self
+                .subagent
+                .as_deref()
+                .is_some_and(|opening| opening != frame_agent);
+            let stale_guardian = self.guardian.as_deref().is_some_and(|opening| {
+                frame_agent != "guardian"
+                    || gateway_protocol::openai::codex_guardian_role(body, context)
+                        .is_some_and(|role| role.header() != Some(opening))
+            });
+            if stale_subagent {
+                context.insert("subagent".into(), Value::from(frame_agent));
+            }
+            if (stale_subagent || stale_guardian)
+                && let Some(Value::Array(headers)) =
+                    context.get_mut(PASSTHROUGH_HEADERS_CONTEXT_KEY)
+            {
+                headers.retain(|pair| match pair.get(0).and_then(Value::as_str) {
+                    Some(OPENAI_SUBAGENT_KEY) => !stale_subagent,
+                    Some("x-codex-guardian") => !stale_guardian,
+                    _ => true,
+                });
+            }
+            return;
+        }
         if let Some(subagent) = self.subagent.as_deref() {
             inject_subagent_metadata(body, subagent);
         }
@@ -120,22 +167,19 @@ impl OpenAiRequestHeaders {
     fn protocol_context(
         &self,
         use_websocket: Option<bool>,
-        frame_turn_metadata: Option<&String>,
+        source: RequestDecodeSource,
     ) -> Map<String, Value> {
         let mut context = Map::new();
         insert_protocol_context(&mut context, "turn_state", self.turn_state.as_ref());
-        insert_protocol_context(
-            &mut context,
-            "turn_metadata",
-            frame_turn_metadata.or(self.turn_metadata.as_ref()),
-        );
-        insert_protocol_context(&mut context, "beta_features", self.beta_features.as_ref());
+        insert_protocol_context(&mut context, "turn_metadata", self.turn_metadata.as_ref());
+        insert_protocol_context(&mut context, "subagent", self.subagent.as_ref());
+        if matches!(source, RequestDecodeSource::WebSocketFrame) {
+            context.insert(
+                gateway_protocol::openai::WEBSOCKET_FRAME_CONTEXT_KEY.to_owned(),
+                Value::Bool(true),
+            );
+        }
         insert_protocol_context(&mut context, "version", self.version.as_ref());
-        insert_protocol_context(
-            &mut context,
-            "include_timing_metrics",
-            self.include_timing_metrics.as_ref(),
-        );
         insert_protocol_context(
             &mut context,
             "codex_window_id",
@@ -337,20 +381,14 @@ pub(super) fn decode_request_object(
         .map(|response_id| ContinuationIntent::PreviousResponseId(response_id.to_owned()))
         .unwrap_or(ContinuationIntent::None);
 
-    request_headers.apply_subagent(&mut object);
-    if request_headers
-        .responses_lite
-        .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-    {
-        // Responses Lite 只支持串行工具调用，上游要求该字段显式为 false
-        object.insert("parallel_tool_calls".to_owned(), Value::Bool(false));
-    }
-    let frame_turn_metadata = match source {
-        RequestDecodeSource::Http => None,
-        RequestDecodeSource::WebSocketFrame => frame_turn_metadata(&object),
-    };
-    let protocol_context = request_headers.protocol_context(use_websocket, frame_turn_metadata);
+    let mut protocol_context = request_headers.protocol_context(use_websocket, source);
+    gateway_protocol::openai::capture_codex_guardian_identity(
+        &object,
+        &mut protocol_context,
+        request_headers.guardian.as_deref(),
+        request_headers.ambiguous_guardian_headers,
+    );
+    request_headers.apply_subagent(&mut object, &mut protocol_context, source);
 
     let semantics =
         gateway_protocol::openai::codex_responses_request_semantics(&object, &protocol_context);
@@ -387,16 +425,6 @@ pub(super) fn decode_request_object(
             user_agent: None,
         },
     })
-}
-
-fn frame_turn_metadata(body: &Map<String, Value>) -> Option<&String> {
-    body.get("client_metadata")
-        .and_then(Value::as_object)
-        .and_then(|metadata| metadata.get(CODEX_TURN_METADATA_KEY))
-        .and_then(|value| match value {
-            Value::String(value) if !value.trim().is_empty() => Some(value),
-            _ => None,
-        })
 }
 
 fn inject_subagent_metadata(body: &mut Map<String, Value>, subagent: &str) {

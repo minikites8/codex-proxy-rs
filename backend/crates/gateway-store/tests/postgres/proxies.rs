@@ -341,21 +341,20 @@ async fn disabled_proxy_projects_direct_while_preserving_bindings_and_credential
         );
         drop(reservation);
         if !enabled {
-            let error = admin
-                .update_account(
-                    update(
-                        "acct_enabled_openai",
-                        AccountProxySelection::Saved(saved.id.clone()),
-                    ),
-                    &context(),
-                )
-                .await
-                .unwrap_err();
-            assert_eq!(error.kind(), AdminStoreErrorKind::Conflict);
+            for selection in [
+                AccountProxySelection::Saved(saved.id.clone()),
+                AccountProxySelection::Url(saved.proxy.clone()),
+            ] {
+                let error = admin
+                    .update_account(update("acct_enabled_openai", selection), &context())
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), AdminStoreErrorKind::Conflict);
+            }
             let error = admin
                 .batch_update_accounts(
                     BatchUpdateAccounts {
-                        quota_limits: None,
+                        quota_settings: None,
                         auto_use_quota_credits: None,
                         account_ids: vec![
                             "acct_enabled_openai".to_owned(),
@@ -416,11 +415,11 @@ async fn seed_paused_quota(database: &TestDatabase, id: &str) {
         "rate_limit": {"primary_window": {"limit_window_seconds": 18000, "used_percent": 99}}
     });
     sqlx::query(
-        "update provider_accounts set quota_limits = $2, quota_paused = true,
+        "update provider_accounts set quota_settings = $2, quota_paused = true,
         provider_quota_json = $3, quota_observed_at = now(), updated_at = now() where id = $1",
     )
     .bind(id)
-    .bind(serde_json::json!({"codex:18000s": 99}))
+    .bind(serde_json::json!({"codex:18000s": {"limitPercent": 99, "warmup": null}}))
     .bind(window)
     .execute(&database.pool)
     .await
@@ -1032,7 +1031,10 @@ async fn managed_proxies_persist_bind_update_all_accounts_and_protect_stale_test
     let original_evidence = paused_evidence().await;
     let selection = AccountProxySelection::Saved(created.id.clone());
     admin
-        .update_account(update("acct_one", selection.clone()), &context)
+        .update_account(
+            update("acct_one", AccountProxySelection::Url(old_proxy.clone())),
+            &context,
+        )
         .await
         .unwrap();
     let read = || async {
@@ -1192,8 +1194,8 @@ async fn managed_proxies_persist_bind_update_all_accounts_and_protect_stale_test
 }
 
 #[tokio::test]
-async fn legacy_urls_join_one_catalog_entry_and_invalid_batch_rolls_back() {
-    let Some(database) = TestDatabase::create("proxy_catalog_legacy").await else {
+async fn imported_urls_share_one_proxy_and_invalid_batch_preserves_the_binding() {
+    let Some(database) = TestDatabase::create("proxy_catalog_import").await else {
         return;
     };
     let accounts = PgProviderAccountRepository::new(database.pool.clone());
@@ -1219,7 +1221,7 @@ async fn legacy_urls_join_one_catalog_entry_and_invalid_batch_rolls_back() {
         admin
             .batch_update_accounts(
                 BatchUpdateAccounts {
-                    quota_limits: None,
+                    quota_settings: None,
                     auto_use_quota_credits: None,
                     model_access: Default::default(),
                     account_ids: vec!["acct_one".to_owned(), "acct_missing".to_owned()],
@@ -1227,9 +1229,7 @@ async fn legacy_urls_join_one_catalog_entry_and_invalid_batch_rolls_back() {
                     concurrency_limit: Some(None),
                     weight: Some(AccountWeight::DEFAULT),
                     group_ids: Some(vec![]),
-                    outbound_proxy: Some(AccountProxySelection::Url(
-                        OutboundProxy::parse("http://127.0.0.1:9090").unwrap()
-                    )),
+                    outbound_proxy: Some(AccountProxySelection::Direct),
                 },
                 Default::default(),
                 &context()

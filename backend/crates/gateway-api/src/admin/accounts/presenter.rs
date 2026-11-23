@@ -53,13 +53,7 @@ pub(super) fn account_models_data(
         models: result
             .models
             .into_iter()
-            .map(|model| {
-                let id = model.id.to_string();
-                AccountModelView {
-                    label: id.clone(),
-                    id,
-                }
-            })
+            .map(|model| AccountModelView::from(model.id))
             .collect(),
         observed_at: observed_at.map(|value| time.rfc3339(&value)),
         observed_at_display: observed_at
@@ -117,7 +111,7 @@ pub(super) fn account_view(
     let (mut quota, refresh_token_expires_at) = account_quota_view(quota, cooldown, now, time);
     quota.protection_rules = protection_rules;
     AccountView {
-        quota_limits: account.quota_limits,
+        quota_settings: account.quota_settings,
         auto_use_quota_credits: account.auto_use_quota_credits,
         upstream,
         capabilities: capabilities.into(),

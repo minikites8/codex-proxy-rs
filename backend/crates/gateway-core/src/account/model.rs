@@ -828,7 +828,7 @@ pub struct ProviderAccount {
     enabled: bool,
     concurrency_limit: Option<AccountConcurrencyLimit>,
     weight: AccountWeight,
-    quota_limits: super::AccountQuotaLimits,
+    quota_settings: super::AccountQuotaSettings,
     quota_paused: bool,
     auto_use_quota_credits: bool,
     model_access: super::AccountModelAccess,
@@ -869,7 +869,7 @@ impl ProviderAccount {
             enabled: true,
             concurrency_limit: None,
             weight: AccountWeight::DEFAULT,
-            quota_limits: super::AccountQuotaLimits::disabled(),
+            quota_settings: super::AccountQuotaSettings::disabled(),
             quota_paused: false,
             auto_use_quota_credits: false,
             model_access: super::AccountModelAccess::all(),
@@ -886,16 +886,20 @@ impl ProviderAccount {
     }
 
     #[must_use]
-    pub fn with_quota_limits(mut self, limits: super::AccountQuotaLimits, paused: bool) -> Self {
+    pub fn with_quota_settings(
+        mut self,
+        limits: super::AccountQuotaSettings,
+        paused: bool,
+    ) -> Self {
         // 只有限额账号需要在取得租约前检测额度窗口的并发更新
         self.quota_paused = paused;
-        self.quota_limits = limits;
+        self.quota_settings = limits;
         self
     }
 
     #[must_use]
-    pub const fn quota_limits(&self) -> &super::AccountQuotaLimits {
-        &self.quota_limits
+    pub const fn quota_settings(&self) -> &super::AccountQuotaSettings {
+        &self.quota_settings
     }
 
     #[must_use]
@@ -1288,6 +1292,7 @@ pub struct CredentialCasUpdateParts {
     pub expected_revision: CredentialRevision,
     pub profile: ProviderAccountUpdate,
     pub preserve_profile: bool,
+    pub preserve_access_token_expiry: bool,
     pub credential: PlaintextCredential,
     pub has_refresh_token: bool,
     pub access_token_expires_at: Option<SystemTime>,
@@ -1302,6 +1307,7 @@ pub struct CredentialCasUpdate {
     expected_revision: CredentialRevision,
     profile: ProviderAccountUpdate,
     preserve_profile: bool,
+    preserve_access_token_expiry: bool,
     credential: PlaintextCredential,
     has_refresh_token: bool,
     access_token_expires_at: Option<SystemTime>,
@@ -1317,6 +1323,10 @@ impl fmt::Debug for CredentialCasUpdate {
             .field("expected_revision", &self.expected_revision)
             .field("profile", &self.profile)
             .field("preserve_profile", &self.preserve_profile)
+            .field(
+                "preserve_access_token_expiry",
+                &self.preserve_access_token_expiry,
+            )
             .field("credential", &self.credential)
             .field("has_refresh_token", &self.has_refresh_token)
             .field("access_token_expires_at", &self.access_token_expires_at)
@@ -1352,6 +1362,7 @@ impl CredentialCasUpdate {
             expected_revision,
             profile,
             preserve_profile: false,
+            preserve_access_token_expiry: false,
             credential,
             has_refresh_token,
             access_token_expires_at,
@@ -1364,6 +1375,13 @@ impl CredentialCasUpdate {
     #[must_use]
     pub const fn preserving_profile(mut self) -> Self {
         self.preserve_profile = true;
+        self
+    }
+
+    /// 沿用同一访问令牌时，保留提交时的有效期，避免覆盖在途收到的撤销事实
+    #[must_use]
+    pub const fn preserving_access_token_expiry(mut self) -> Self {
+        self.preserve_access_token_expiry = true;
         self
     }
 
@@ -1433,6 +1451,7 @@ impl CredentialCasUpdate {
             expected_revision: self.expected_revision,
             profile: self.profile,
             preserve_profile: self.preserve_profile,
+            preserve_access_token_expiry: self.preserve_access_token_expiry,
             credential: self.credential,
             has_refresh_token: self.has_refresh_token,
             access_token_expires_at: self.access_token_expires_at,

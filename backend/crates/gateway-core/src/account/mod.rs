@@ -6,29 +6,35 @@ pub use error_protection::*;
 mod fast_mode;
 pub use fast_mode::FastMode;
 mod location;
-pub use location::{InvalidRequestLocation, RequestLocation};
+pub use location::{InvalidRequestLocation, OpenAiRequestCountry, RequestLocation};
 mod model;
 mod model_access;
 pub use model_access::{
     AccountModelAccess, AccountModelAccessMode, InvalidAccountModelAccess,
     MAX_ACCOUNT_ACCESS_MODELS,
 };
-mod quota_limits;
-pub use quota_limits::{AccountQuotaLimits, QuotaMergeBase, QuotaPauseDecision};
+mod quota_settings;
+pub use quota_settings::{
+    AccountQuotaSettings, QuotaBucketSettings, QuotaBucketWarmup, QuotaMergeBase,
+    QuotaPauseDecision,
+};
 mod proxy;
 pub use proxy::{InvalidOutboundProxy, OutboundProxy};
+mod scheduling;
 pub mod scope;
 mod selection;
-mod smart_scheduling;
 mod store;
 mod upstream;
 
 pub use error::CredentialError;
 pub use model::*;
+pub use scheduling::{
+    QuotaResetPeriod, ResetWindowWeights, SchedulingConfigError, SmartSchedulingConfig,
+};
 pub(crate) use selection::smart_score;
 pub use selection::*;
-pub use smart_scheduling::{SmartSchedulingConfig, SmartSchedulingConfigError};
 pub use store::{
-    AccountCatalogObservation, AccountCatalogOmissions, ProviderAccountStore, StoredAccountCatalog,
+    AccountCatalogObservation, AccountCatalogOmissions, ProviderAccountStore, QuotaWarmupState,
+    QuotaWarmupStateUpdate, StoredAccountCatalog,
 };
 pub use upstream::*;

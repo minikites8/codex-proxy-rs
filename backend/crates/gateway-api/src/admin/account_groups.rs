@@ -21,12 +21,15 @@ use gateway_admin::model::{
         UpdateAccountGroup,
     },
 };
-use gateway_core::{account::FastMode, routing::AccountGroupId};
+use gateway_core::{
+    account::{AccountModelAccess, FastMode},
+    routing::AccountGroupId,
+};
 use serde::{Deserialize, Serialize};
 
 use super::{
     AdminAuth, AdminEnvelope, AdminError, AdminJson, AdminQuery, AdminResponse, PageMeta,
-    WireValidationError, wire::map_admin_service_error,
+    WireValidationError, accounts::AccountModelView, wire::map_admin_service_error,
 };
 
 /// 账号、代理与 Client Key 共用的分组引用
@@ -51,7 +54,6 @@ impl From<gateway_admin::model::account_groups::AccountGroupRef> for AccountGrou
 }
 
 const DEFAULT_PAGE_SIZE: u32 = 50;
-const MAX_PAGE_SIZE: u32 = 200;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -66,7 +68,7 @@ impl ListAccountGroupsQuery {
     fn into_command(self) -> Result<AccountGroupListQuery, WireValidationError> {
         let page = self.page.unwrap_or(1);
         let page_size = self.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
-        if page == 0 || page_size == 0 || page_size > MAX_PAGE_SIZE {
+        if page == 0 {
             return Err(WireValidationError::new("page"));
         }
         let search = self
@@ -91,15 +93,19 @@ impl ListAccountGroupsQuery {
     }
 }
 
-const fn default_allow_image_generation() -> bool {
+const fn default_allowed() -> bool {
     true
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateAccountGroupRequest {
-    #[serde(default = "default_allow_image_generation")]
+    #[serde(default = "default_allowed")]
     allow_image_generation: bool,
+    #[serde(default = "default_allowed")]
+    allow_subagents: bool,
+    #[serde(default)]
+    model_access: AccountModelAccess,
     #[serde(default)]
     fast_mode: FastMode,
     name: String,
@@ -111,6 +117,8 @@ struct CreateAccountGroupRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateAccountGroupRequest {
     allow_image_generation: Option<bool>,
+    allow_subagents: Option<bool>,
+    model_access: Option<AccountModelAccess>,
     fast_mode: Option<FastMode>,
     id: String,
     name: String,
@@ -128,6 +136,8 @@ struct AccountGroupIdRequest {
 #[serde(rename_all = "camelCase")]
 struct AccountGroupView {
     allow_image_generation: bool,
+    allow_subagents: bool,
+    model_access: AccountModelAccess,
     fast_mode: FastMode,
     id: String,
     name: String,
@@ -176,6 +186,8 @@ impl From<(AccountGroupRecord, crate::time::TimePresenter)> for AccountGroupView
             description: record.description,
             fast_mode: record.fast_mode,
             allow_image_generation: record.allow_image_generation,
+            allow_subagents: record.allow_subagents,
+            model_access: record.model_access,
             color: record.color.as_str().to_owned(),
             enabled: record.enabled,
             member_count: record.member_count,
@@ -305,6 +317,7 @@ where
 {
     Router::new()
         .route("/api/admin/account-groups", get(list::<S>))
+        .route("/api/admin/account-groups/models", get(models::<S>))
         .route("/api/admin/account-groups/options", get(list_options::<S>))
         .route("/api/admin/account-groups/create", post(create::<S>))
         .route("/api/admin/account-groups/update", post(update::<S>))
@@ -330,6 +343,32 @@ where
     Ok(AdminResponse::new(
         StatusCode::OK,
         AdminEnvelope::ok(AccountGroupOptionsPageData::from(result)),
+    ))
+}
+
+#[derive(Serialize)]
+struct AccountGroupModelsData {
+    models: Vec<AccountModelView>,
+}
+
+async fn models<S>(
+    _auth: AdminAuth,
+    State(state): State<S>,
+    AdminQuery(query): AdminQuery<AccountGroupIdRequest>,
+) -> Result<impl IntoResponse, AdminError>
+where
+    S: SessionState + Send + Sync,
+{
+    let models = state
+        .admin_services()
+        .account_groups()
+        .models(&group_id(query.id)?)
+        .map_err(map_service_error)?;
+    Ok(AdminResponse::new(
+        StatusCode::OK,
+        AdminEnvelope::ok(AccountGroupModelsData {
+            models: models.into_iter().map(AccountModelView::from).collect(),
+        }),
     ))
 }
 
@@ -372,6 +411,8 @@ where
                 &auth.context().mutation_context(),
                 CreateAccountGroup {
                     allow_image_generation: request.allow_image_generation,
+                    allow_subagents: request.allow_subagents,
+                    model_access: request.model_access,
                     name: request.name,
                     description: request.description,
                     fast_mode: request.fast_mode,
@@ -401,6 +442,8 @@ where
                 &auth.context().mutation_context(),
                 UpdateAccountGroup {
                     allow_image_generation: request.allow_image_generation,
+                    allow_subagents: request.allow_subagents,
+                    model_access: request.model_access,
                     id: group_id(request.id)?,
                     name: request.name,
                     description: request.description,
@@ -507,11 +550,16 @@ fn group_color(value: &str) -> Result<AccountGroupColor, AdminError> {
 
 fn validate_group_fields(name: &str, description: Option<&str>) -> Result<(), AdminError> {
     gateway_admin::model::account_groups::validate_group_fields(name, description)
-        .map_err(|_| AdminError::bad_request("账号组请求不合法"))
+        .map_err(map_admin_service_error)
 }
 
-fn map_wire_error(_: WireValidationError) -> AdminError {
-    AdminError::bad_request("账号组查询参数不合法")
+fn map_wire_error(error: WireValidationError) -> AdminError {
+    match error.field() {
+        "page" => AdminError::bad_request("页码须大于 0"),
+        "pageSize" => AdminError::bad_request(format!("每页数量须为 1 至 {}", PageSize::MAX)),
+        "search" => AdminError::bad_request("搜索内容最多 256 字节，不能包含控制字符"),
+        field => AdminError::bad_request(format!("{field} 字段不合法")),
+    }
 }
 
 fn map_service_error(error: gateway_admin::model::AdminError) -> AdminError {

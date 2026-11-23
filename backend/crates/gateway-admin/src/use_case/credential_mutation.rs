@@ -149,20 +149,22 @@ pub(super) async fn pending_authorization(
         }
         None => {
             use crate::model::proxies::AccountProxySelection;
-            proxy = match &command.outbound_proxy {
-                Some(AccountProxySelection::Url(value)) => Some(value.clone()),
-                Some(AccountProxySelection::Saved(id)) => {
-                    let record = proxies
-                        .get(id)
-                        .await
-                        .map_err(|error| map_store_error(error, "proxy"))?;
-                    proxy_id = Some(record.id);
-                    if !record.enabled {
-                        return Err(AdminError::invalid("代理已禁用，请启用后再选择"));
-                    }
-                    Some(record.proxy)
+            let saved = match &command.outbound_proxy {
+                Some(AccountProxySelection::Url(value)) => proxies.find_by_url(value).await,
+                Some(AccountProxySelection::Saved(id)) => proxies.get(id).await.map(Some),
+                Some(AccountProxySelection::Direct) | None => Ok(None),
+            }
+            .map_err(|error| map_store_error(error, "proxy"))?;
+            proxy = if let Some(record) = saved {
+                if !record.enabled {
+                    return Err(AdminError::invalid("代理已禁用，请启用后再选择"));
                 }
-                Some(AccountProxySelection::Direct) | None => None,
+                proxy_id = Some(record.id);
+                Some(record.proxy)
+            } else if let Some(AccountProxySelection::Url(value)) = &command.outbound_proxy {
+                Some(value.clone())
+            } else {
+                None
             };
             AuthorizationMutationTarget::Create {
                 name: command.name.clone(),

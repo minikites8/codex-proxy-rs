@@ -1,16 +1,14 @@
-//! Responses WebSocket endpoint、opening handshake 与首帧发送
+//! Responses WebSocket endpoint、opening handshake 与请求发送
 
-use std::time::Duration;
+use std::{error::Error as _, io, time::Duration};
 
 use bytes::Bytes;
 use gateway_core::error::ProxyConnectionHint;
 use gateway_protocol::openai::events;
 use tokio::{io::BufWriter, time::timeout};
-use tokio_tungstenite::{
-    Connector, MaybeTlsStream, client_async_tls_with_config, connect_async_tls_with_config,
-};
+use tokio_tungstenite::{Connector, MaybeTlsStream, client_async_tls_with_config};
 use tungstenite::{
-    self, Message,
+    self,
     extensions::{ExtensionsConfig, compression::deflate::DeflateConfig},
     handshake::client::Request as WsRequest,
     http::Response as WsResponse,
@@ -29,15 +27,16 @@ use crate::{
 
 use super::{
     error::CodexWebSocketExchangeError,
-    model::{CodexWebSocketConnection, CodexWebSocketRequest, WebSocketContinuationRequirement},
+    model::{
+        CodexWebSocketConnection, CodexWebSocketRequest, ResponseCreateOpening,
+        WebSocketContinuationRequirement,
+    },
     pool::CodexWebSocketConnectionMetadata,
     pump::{PumpLogContext, PumpedWebSocket, RawWsStream},
 };
 
-use super::control::WEBSOCKET_SEND_TIMEOUT;
-
 const WEBSOCKET_EXTENSIONS: &str = "permessage-deflate; client_max_window_bits";
-const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl CodexWebSocketConnection {
     /// 复用传输库的握手编码检查，不能在拨号后才发现插件输出不可表示
@@ -97,41 +96,41 @@ impl CodexWebSocketConnection {
         }
     }
 
-    /// 构造 Responses WebSocket opening 与首个 `response.create` 文本帧
+    /// 构造 Responses WebSocket opening 与首条 `response.create` 消息
     pub fn responses_create_request(
         base_url: &str,
         websocket_key: &str,
         business_headers: Vec<(String, String)>,
         request: &CodexResponsesRequest,
     ) -> Result<CodexWebSocketRequest, serde_json::Error> {
-        Self::responses_create_request_for_path(
+        Ok(Self::response_create_opening_for_path(
             base_url,
             CODEX_RESPONSES_PATH,
             websocket_key,
             business_headers,
             request,
         )
+        .with_payload(websocket_response_create_payload_text(request)?))
     }
 
-    pub(crate) fn responses_create_request_for_path(
+    pub(crate) fn response_create_opening_for_path(
         base_url: &str,
         path: &str,
         websocket_key: &str,
         business_headers: Vec<(String, String)>,
         request: &CodexResponsesRequest,
-    ) -> Result<CodexWebSocketRequest, serde_json::Error> {
+    ) -> ResponseCreateOpening {
         let mut connection = Self::responses(base_url, websocket_key, business_headers);
         let endpoint = crate::transport::endpoint_url(base_url, path);
         connection.endpoint = endpoint
             .replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1);
-        Ok(CodexWebSocketRequest {
+        ResponseCreateOpening {
             connection,
-            payload_text: websocket_response_create_payload_text(request)?,
             continuation: WebSocketContinuationRequirement::from_request(request),
             codex_search_declared: (path == CODEX_RESPONSES_PATH)
                 .then(|| crate::compat::declares_hosted_search(request.body())),
-        })
+        }
     }
 }
 
@@ -162,21 +161,6 @@ pub(super) async fn connect_pumped_websocket(
 ) -> Result<(PumpedWebSocket, WsResponse<Option<Vec<u8>>>), CodexWebSocketExchangeError> {
     let (raw, response) = connect_websocket(connection, fast_path).await?;
     Ok((PumpedWebSocket::new(raw, context, proxy_permit), response))
-}
-
-pub(super) async fn send_websocket_request(
-    websocket: &PumpedWebSocket,
-    payload_text: &str,
-) -> Result<(), CodexWebSocketExchangeError> {
-    timeout(
-        WEBSOCKET_SEND_TIMEOUT,
-        websocket.send(Message::Text(payload_text.to_string().into())),
-    )
-    .await
-    .map_err(|_| CodexWebSocketExchangeError::SendTimeout {
-        timeout: WEBSOCKET_SEND_TIMEOUT,
-    })??;
-    Ok(())
 }
 
 pub(super) fn websocket_connection_metadata(
@@ -238,22 +222,6 @@ async fn connect_websocket(
             crate::transport::connection::acquire().await
         }
         .map_err(tungstenite::Error::Io)?;
-        // 保留原生直连握手，显式出口不继承全局代理
-        if connection.outbound_proxy.is_none()
-            && matches!(
-                tungstenite::proxy::ProxyConfig::from_env(request.uri()),
-                Ok(None)
-            )
-        {
-            let (websocket, response) = connect_async_tls_with_config(
-                request,
-                Some(websocket_config(connection)),
-                false,
-                connector,
-            )
-            .await?;
-            return Ok((Box::new(websocket) as RawWsStream, response));
-        }
         let stream = dial_account(connection, &mut proxy_hint).await?;
         match stream {
             MaybeTlsStream::Plain(tcp) => {
@@ -310,10 +278,14 @@ async fn dial_account(
         _ => host.to_owned(),
     };
     let port = endpoint.port_or_known_default().ok_or_else(invalid)?;
-    let Some(proxy) = connection.outbound_proxy.as_ref() else {
-        return Ok(MaybeTlsStream::Plain(connect_tcp(host, port).await?));
-    };
     *proxy_hint = Some(ProxyConnectionHint::InvalidConfiguration);
+    let Some(proxy) =
+        gateway_egress::for_destination(connection.outbound_proxy.as_ref(), &endpoint)
+            .map_err(|_| invalid())?
+    else {
+        *proxy_hint = None;
+        return Ok(MaybeTlsStream::Plain(connect_tcp(&dns_host, port).await?));
+    };
     let mut proxy_url = url::Url::parse(proxy.expose_url()).map_err(|_| invalid())?;
     let tls_proxy = proxy_url.scheme() == "https";
     let proxy_port = proxy_url.port_or_known_default().ok_or_else(invalid)?;
@@ -334,7 +306,7 @@ async fn dial_account(
         *proxy_hint = None;
         let tls = tls::account_proxy_tls_config().map_err(|_| invalid())?;
         let name = rustls_pki_types::ServerName::try_from(proxy_host).map_err(|_| invalid())?;
-        *proxy_hint = Some(ProxyConnectionHint::Unreachable);
+        *proxy_hint = Some(ProxyConnectionHint::CheckProxy);
         MaybeTlsStream::Rustls(
             tokio_rustls::TlsConnector::from(tls)
                 .connect(name, tcp)
@@ -368,7 +340,7 @@ async fn dial_account(
     Ok(stream.into_inner())
 }
 
-async fn connect_tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream, tungstenite::Error> {
+async fn connect_tcp(host: &str, port: u16) -> io::Result<tokio::net::TcpStream> {
     use hyper_util::client::legacy::connect::HttpConnector;
     use tower_service::Service;
 
@@ -379,14 +351,20 @@ async fn connect_tcp(host: &str, port: u16) -> Result<tokio::net::TcpStream, tun
     );
     let uri = format!("http://{authority}")
         .parse::<hyper::Uri>()
-        .map_err(|_| tungstenite::Error::Io(std::io::Error::other("invalid egress endpoint")))?;
+        .map_err(|_| io::Error::other("invalid egress endpoint"))?;
     let mut connector = HttpConnector::new();
     connector
         .call(uri)
         .await
         .map(|stream| stream.into_inner())
-        .map_err(|_| {
-            tungstenite::Error::Io(std::io::Error::other("account WebSocket connection failed"))
+        .map_err(|error| {
+            // 保留系统错误码或 I/O 类型，不把 Hyper 记录的目标地址带入诊断
+            let Some(cause) = error.source().and_then(|e| e.downcast_ref::<io::Error>()) else {
+                return io::Error::other("account WebSocket connection failed");
+            };
+            cause
+                .raw_os_error()
+                .map_or_else(|| cause.kind().into(), io::Error::from_raw_os_error)
         })
 }
 

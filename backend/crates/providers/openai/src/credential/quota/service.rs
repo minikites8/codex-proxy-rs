@@ -34,30 +34,6 @@ fn upstream_error_status(error: &CodexClientError) -> Option<u16> {
     }
 }
 
-/// 从上游错误体提取稳定错误码：优先 `/error/code`，其次 `/code`
-///
-/// 只接受有界的 ASCII 标识，避免把自由文本作为错误码写入诊断
-fn upstream_error_code(error: &CodexClientError) -> Option<String> {
-    let CodexClientError::Upstream { body, .. } = error else {
-        return None;
-    };
-    let value = serde_json::from_str::<Value>(body).ok()?;
-    let code = value
-        .pointer("/error/code")
-        .or_else(|| value.pointer("/code"))
-        .and_then(Value::as_str)?
-        .trim();
-    if code.is_empty()
-        || code.len() > 64
-        || !code
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    {
-        return None;
-    }
-    Some(code.to_owned())
-}
-
 impl CodexCredentialQuotaService {
     pub fn new(
         repository: CodexCredentialRepository,
@@ -260,6 +236,16 @@ impl CodexCredentialQuotaService {
                                 );
                             }
                         }
+                        Some(QuotaEndpointFailure::AccessTokenRevoked) => {
+                            match self.store.expire_access_token(&account, observed_at).await {
+                                Ok(true) => summary.revoked += 1,
+                                Ok(false) => summary.stale += 1,
+                                Err(error) => {
+                                    summary.transient += 1;
+                                    tracing::warn!(account_id = %account.id(), %error, "OpenAI access token expiry write failed");
+                                }
+                            }
+                        }
                         Some(QuotaEndpointFailure::Credential { state, reason }) => {
                             summary.banned += 1;
                             self.persist_credential_failure(&account, state, reason, observed_at)
@@ -439,6 +425,11 @@ impl CodexCredentialQuotaService {
                         self.record_confirmed_exhaustion(&account, evidence, None, observed_at)
                             .await?;
                     }
+                    Some(QuotaEndpointFailure::AccessTokenRevoked) => {
+                        self.store
+                            .expire_access_token(&account, observed_at)
+                            .await?;
+                    }
                     Some(QuotaEndpointFailure::Credential { state, reason }) => {
                         self.persist_credential_failure(&account, state, reason, observed_at)
                             .await;
@@ -471,6 +462,7 @@ impl CodexCredentialQuotaService {
                     .ok_or(CodexCredentialQuotaError::InvalidCredentialData)?,
             );
             object.remove(RECOVERY_FIELD);
+            object.remove(BUCKET_USAGE_FIELD);
             object.remove(LIMIT_EVIDENCE_FIELD);
             let mut snapshot = parse_account_quota_snapshot(
                 account.id().clone(),
@@ -478,16 +470,21 @@ impl CodexCredentialQuotaService {
                 observed_at,
                 &Value::Object(object.clone()),
             )?;
-            let (merge_base, previous) =
-                if account.quota().is_exhausted() || !account.quota_limits().is_empty() {
-                    let (base, snapshot) = self.read_snapshot_with_base(account).await?;
-                    if base.observed_at.is_some_and(|at| at >= observed_at) {
-                        return Err(CodexCredentialQuotaError::RevisionConflict);
-                    }
-                    (Some(base), snapshot)
-                } else {
-                    (None, None)
-                };
+            // 请求使用证据与上游比例分开保留，0% 取整不能让主动刷新抹掉已发生的请求
+            let (base, previous) = self.read_snapshot_with_base(account).await?;
+            if base.observed_at.is_some_and(|at| at >= observed_at) {
+                return Err(CodexCredentialQuotaError::RevisionConflict);
+            }
+            let merge_base = Some(base);
+            if let Some(previous) = &previous {
+                snapshot.last_used_at.clone_from(&previous.last_used_at);
+                if !snapshot.last_used_at.is_empty() {
+                    object.insert(
+                        BUCKET_USAGE_FIELD.into(),
+                        serde_json::json!(snapshot.last_used_at),
+                    );
+                }
+            }
             // 失败后回读只允许明确可用的点数恢复访问，套餐 allowed 仍可能滞后
             let observe_access = matches!(authority, QuotaRefreshAuthority::ObserveAccess)
                 || (account.auto_use_quota_credits() && snapshot.credits_usable());
@@ -515,7 +512,11 @@ impl CodexCredentialQuotaService {
                         .with_observed_at(observed_at),
                 });
             }
-            snapshot.retain_limit_evidence(account.quota_limits(), previous.as_ref(), &mut object);
+            snapshot.retain_limit_evidence(
+                account.quota_settings(),
+                previous.as_ref(),
+                &mut object,
+            );
             let state = if matches!(authority, QuotaRefreshAuthority::PreserveAccess) {
                 snapshot.access_with_credits(account.quota(), account.auto_use_quota_credits())
             } else {
@@ -531,7 +532,9 @@ impl CodexCredentialQuotaService {
             if self
                 .store
                 .compare_and_swap_quota(QuotaObservation {
-                    quota_pause: Some(snapshot.pause_decision(account.quota_limits(), merge_base)),
+                    quota_pause: Some(
+                        snapshot.pause_decision(account.quota_settings(), merge_base),
+                    ),
                     expected_connection: None,
                     plan_type: observed_account_plan(account.plan_type(), snapshot.plan_type()),
                     account_id: account.id().clone(),

@@ -199,6 +199,7 @@ impl ProviderAccountStore for MemoryProviderAccountStore {
             credential,
             has_refresh_token,
             access_token_expires_at,
+            preserve_access_token_expiry,
             next_refresh_at,
             account_state,
         } = update.into_parts();
@@ -207,6 +208,11 @@ impl ProviderAccountStore for MemoryProviderAccountStore {
         if stored.account.revision() != expected_revision {
             return Ok(CredentialCasOutcome::Conflict);
         }
+        let access_token_expires_at = if preserve_access_token_expiry {
+            stored.account.access_token_expires_at()
+        } else {
+            access_token_expires_at
+        };
         let next = expected_revision.next().map_err(|_| invalid())?;
         let credential_state = account_state
             .as_ref()
@@ -296,7 +302,7 @@ impl ProviderAccountStore for MemoryProviderAccountStore {
                 .as_ref()
                 .is_some_and(|old| old.observed_at > observation.observed_at)
             || observation.quota_pause.as_ref().is_some_and(|decision| {
-                decision.limits != *stored.account.quota_limits()
+                decision.limits != *stored.account.quota_settings()
                     || decision.merge_base.is_some_and(|base| {
                         base.observed_at != stored.quota.as_ref().map(|old| old.observed_at)
                     })
@@ -322,7 +328,7 @@ impl ProviderAccountStore for MemoryProviderAccountStore {
             }
             replacement
         })
-        .with_quota_limits(stored.account.quota_limits().clone(), paused);
+        .with_quota_settings(stored.account.quota_settings().clone(), paused);
         Ok(QuotaWriteOutcome::Updated)
     }
 
@@ -551,6 +557,7 @@ impl ProviderLeasePort for TestLeases {
                             last_started_at: None,
                             quota_reset_at: None,
                             quota_remaining_rank: None,
+                            quota_reset_windows: None,
                             cooldown: None,
                             failure_rate_basis_points: None,
                             first_output_latency_ms: None,
@@ -1063,7 +1070,7 @@ pub fn account_record(account: &ProviderAccount) -> AccountRecord {
     let now = Utc::now();
     AccountRecord {
         quota_paused: false,
-        quota_limits: Default::default(),
+        quota_settings: Default::default(),
         auto_use_quota_credits: false,
         outbound_proxy_id: None,
         outbound_proxy_enabled: true,

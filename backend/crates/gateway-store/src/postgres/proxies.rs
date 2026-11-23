@@ -348,40 +348,38 @@ pub(crate) async fn resolve_proxy_selection(
     transaction: &mut Transaction<'_, Postgres>,
     selection: &AccountProxySelection,
 ) -> StoreResult<(Option<String>, Option<OutboundProxy>)> {
-    match selection {
-        AccountProxySelection::Direct => Ok((None, None)),
+    let id = match selection {
+        AccountProxySelection::Direct => return Ok((None, None)),
         AccountProxySelection::Url(proxy) => {
-            let (id, _) = ensure_proxy_for_url(transaction, proxy, None).await?;
-            Ok((Some(id), Some(proxy.clone())))
+            ensure_proxy_for_url(transaction, proxy, None).await?.0
         }
-        AccountProxySelection::Saved(id) => {
-            let (value, enabled, limit): (String, bool, i64) = sqlx::query_as(
-                "select proxy_url, enabled, max_websocket_connections from outbound_proxies where id = $1 for share",
-            )
-            .bind(id)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| StoreError::NotFound {
-                source: None,
-                entity: ENTITY,
-                id: id.clone(),
-            })?;
-            if !enabled {
-                return Err(conflict(id));
-            }
-            Ok((
-                Some(id.clone()),
-                Some(
-                    OutboundProxy::parse(&value)
-                        .map_err(|source| invalid().with_source(source))?
-                        .with_max_websocket_connections(
-                            u32::try_from(limit).map_err(|source| invalid().with_source(source))?,
-                        ),
-                ),
-            ))
-        }
+        AccountProxySelection::Saved(id) => id.clone(),
+    };
+    let (value, enabled, limit): (String, bool, i64) = sqlx::query_as(
+        "select proxy_url, enabled, max_websocket_connections from outbound_proxies where id = $1 for share",
+    )
+    .bind(&id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(|| StoreError::NotFound {
+        source: None,
+        entity: ENTITY,
+        id: id.clone(),
+    })?;
+    if !enabled {
+        return Err(conflict(&id));
     }
+    Ok((
+        Some(id),
+        Some(
+            OutboundProxy::parse(&value)
+                .map_err(|source| invalid().with_source(source))?
+                .with_max_websocket_connections(
+                    u32::try_from(limit).map_err(|source| invalid().with_source(source))?,
+                ),
+        ),
+    ))
 }
 
 async fn audit(
@@ -646,6 +644,22 @@ impl ProxyStore for PgProxyRepository {
             page: query.page,
             page_size: query.page_size.get(),
         })
+    }
+
+    async fn find_by_url(&self, proxy: &OutboundProxy) -> AdminStoreResult<Option<ProxyRecord>> {
+        let mut builder = QueryBuilder::<Postgres>::new(SELECT);
+        builder
+            .push(" where p.proxy_url = ")
+            .push_bind(proxy.expose_url())
+            .push(" order by p.created_at, p.id limit 1");
+        builder
+            .build()
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|source| store_error(unavailable(source)))?
+            .map(record)
+            .transpose()
+            .map_err(store_error)
     }
 
     async fn get(&self, id: &str) -> AdminStoreResult<ProxyRecord> {

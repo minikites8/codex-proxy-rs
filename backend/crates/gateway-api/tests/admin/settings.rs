@@ -40,6 +40,8 @@ async fn response_json(response: axum::response::Response) -> Value {
 fn update_body() -> Value {
     json!({
         "configRevision": 7,
+        "openaiOauthGuardianReviewModel": true,
+        "openaiRequestCountry": {"mode": "follow_location"},
         "codexPrivacyPolicy": {"enabled":false,"onError":"skip_rule","rules":[]},
         "requestLocationEnabled": false,
         "requestLocation": {"country":"US", "region":"Ohio", "city":"Piketon", "timezone":"America/New_York"},
@@ -63,6 +65,7 @@ fn update_body() -> Value {
         "responsesMaxDecompressedBodyBytes": 67108864,
         "rotationStrategy": "round_robin",
         "smartScheduling": gateway_core::account::SmartSchedulingConfig::default(),
+        "quotaResetWindowWeights": gateway_core::account::ResetWindowWeights::default(),
         "minCodexDesktopVersion": "26.825.6671",
         "minCodexCliVersion": "0.40.0",
         "usageRetentionDays": 31,
@@ -72,6 +75,7 @@ fn update_body() -> Value {
         "accountWarmupEnabled": false,
         "accountWarmupCron": "0 8 * * *",
         "accountWarmupModel": null,
+        "resetCreditOnLowWeeklyQuota": false,
         "resetCreditLeadMinutes": 10,
         "resetCreditMaxWeeklyRemainingPercent": null
     })
@@ -264,12 +268,14 @@ fn error_protection_requires_an_explicit_policy_in_settings_replacement() {
 }
 
 #[tokio::test]
-async fn smart_settings_round_trip_and_invalid_updates_leave_the_saved_value_intact() {
+async fn scheduling_settings_round_trip_and_invalid_updates_leave_the_saved_value_intact() {
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
     let mut body = update_body();
-    let custom = json!({"loadWeight": 2.0, "quotaWeight": 0.0, "healthWeight": 1.0, "latencyWeight": 0.5, "resetWeight": 1.2, "queueWeight": 2.3});
+    let custom = json!({"loadWeight": 2.0, "quotaWeight": 0.0, "healthWeight": 1.0, "latencyWeight": 0.5, "resetWeight": 1.2, "queueWeight": 2.3, "resetWindowWeights":{"fiveHour":0.0,"weekly":1.5,"monthly":0.0}});
     body["smartScheduling"] = custom.clone();
+    let windows = json!({"fiveHour":2.5,"weekly":0.0,"monthly":1.0});
+    body["quotaResetWindowWeights"] = windows.clone();
     let response = app(fixture.state())
         .oneshot(request(
             Method::POST,
@@ -281,6 +287,7 @@ async fn smart_settings_round_trip_and_invalid_updates_leave_the_saved_value_int
     assert_eq!(response.status(), StatusCode::OK);
     let response = response_json(response).await;
     assert_eq!(response["data"]["smartScheduling"], custom);
+    assert_eq!(response["data"]["quotaResetWindowWeights"], windows);
     assert_eq!(
         response["data"]["smartSchedulingDefaults"],
         json!(gateway_core::account::SmartSchedulingConfig::default())
@@ -301,36 +308,61 @@ async fn smart_settings_round_trip_and_invalid_updates_leave_the_saved_value_int
         missing.as_object_mut().unwrap().remove(field);
         invalid_values.push(missing);
     }
-    for invalid in invalid_values {
-        body["smartScheduling"] = invalid;
+    let invalid_windows = [
+        json!({}),
+        json!({"weekly":1}),
+        json!(null),
+        json!({"fiveHour":0,"weekly":1.23,"monthly":0}),
+        json!({"fiveHour":-1,"weekly":1,"monthly":0}),
+        json!({"fiveHour":0,"weekly":1,"monthly":10.1}),
+        json!({"fiveHour":0,"weekly":1,"monthly":0,"daily":1}),
+    ];
+    for windows in &invalid_windows {
+        let mut invalid = custom.clone();
+        invalid["resetWindowWeights"] = windows.clone();
+        invalid_values.push(invalid);
+    }
+    for (field, invalid) in invalid_values
+        .into_iter()
+        .map(|value| ("smartScheduling", value))
+        .chain(
+            invalid_windows
+                .into_iter()
+                .map(|value| ("quotaResetWindowWeights", value)),
+        )
+    {
+        let mut invalid_body = body.clone();
+        invalid_body[field] = invalid;
         let response = app(fixture.state())
             .oneshot(request(
                 Method::POST,
                 "/api/admin/settings/update",
-                Some(body.clone()),
+                Some(invalid_body),
             ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
-    body.as_object_mut().unwrap().remove("smartScheduling");
-    let response = app(fixture.state())
-        .oneshot(request(
-            Method::POST,
-            "/api/admin/settings/update",
-            Some(body),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    for field in ["smartScheduling", "quotaResetWindowWeights"] {
+        let mut missing = body.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        let response = app(fixture.state())
+            .oneshot(request(
+                Method::POST,
+                "/api/admin/settings/update",
+                Some(missing),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let response = app(fixture.state())
         .oneshot(request(Method::GET, "/api/admin/settings", None))
         .await
         .unwrap();
-    assert_eq!(
-        response_json(response).await["data"]["smartScheduling"],
-        custom
-    );
+    let saved = response_json(response).await;
+    assert_eq!(saved["data"]["smartScheduling"], custom);
+    assert_eq!(saved["data"]["quotaResetWindowWeights"], windows);
 }
 
 #[test]
@@ -344,11 +376,11 @@ fn settings_request_should_reject_unknown_rotation_strategy() {
 }
 
 #[tokio::test]
-async fn short_request_retention_round_trips_and_invalid_days_do_not_replace_it() {
+async fn request_retention_round_trips_and_invalid_days_do_not_replace_it() {
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
     let mut body = update_body();
-    for days in [1, 3, 7, 15, 30, 31] {
+    for days in [1, 31, 32, 365, 3650, u32::MAX] {
         body["usageRetentionDays"] = json!(days);
         let response = app(fixture.state())
             .oneshot(request(
@@ -365,8 +397,7 @@ async fn short_request_retention_round_trips_and_invalid_days_do_not_replace_it(
     }
     for (days, expected_status) in [
         (json!(0), StatusCode::BAD_REQUEST),
-        (json!(32), StatusCode::BAD_REQUEST),
-        (json!(u32::MAX), StatusCode::BAD_REQUEST),
+        (json!(u64::from(u32::MAX) + 1), StatusCode::BAD_REQUEST),
         (json!(-1), StatusCode::UNPROCESSABLE_ENTITY),
         (json!(1.5), StatusCode::UNPROCESSABLE_ENTITY),
         (json!(null), StatusCode::UNPROCESSABLE_ENTITY),
@@ -389,7 +420,7 @@ async fn short_request_retention_round_trips_and_invalid_days_do_not_replace_it(
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response_json(response).await["data"]["usageRetentionDays"],
-        31
+        u32::MAX
     );
 }
 
@@ -403,14 +434,19 @@ fn settings_request_accepts_unlimited_default_account_concurrency() {
 }
 
 #[test]
-fn settings_request_validates_cron_and_allows_disabled_empty_schedule() {
+fn warmup_cron_is_required_and_may_be_empty_only_when_disabled() {
     for (enabled, cron, valid) in [
         (false, "", true),
         (true, "", false),
         (false, "08:00", false),
         (true, "0 8 * * MON-FRI", true),
         (true, "60 8 * * *", false),
+        (true, "0 8 * * *;30 13 * * *", true),
         (true, "0 8 * * *\n30 13 * * *", false),
+        (true, "0 8 * * *;60 13 * * *", false),
+        (false, "0 8 * * *;", false),
+        (true, "0 8 * * *;;30 13 * * *", false),
+        (true, "0 8 * * *\r\n30 13 * * *", false),
     ] {
         let mut body = update_body();
         body["accountWarmupEnabled"] = json!(enabled);
@@ -423,10 +459,14 @@ fn settings_request_validates_cron_and_allows_disabled_empty_schedule() {
             assert_eq!(error.field(), "accountWarmupCron");
         }
     }
-    let mut legacy = update_body();
-    legacy.as_object_mut().unwrap().remove("accountWarmupCron");
-    legacy["accountWarmupScheduleTime"] = json!("08:00");
-    assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(legacy).is_err());
+    let mut oversized = update_body();
+    oversized["accountWarmupCron"] = json!(["* * * * *"; 26].join(";"));
+    let request: UpdateRuntimeSettingsRequest = serde_json::from_value(oversized).unwrap();
+    assert_eq!(request.validate().unwrap_err().field(), "accountWarmupCron");
+
+    let mut missing = update_body();
+    missing.as_object_mut().unwrap().remove("accountWarmupCron");
+    assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(missing).is_err());
 }
 
 #[test]
@@ -499,6 +539,17 @@ fn settings_service_contract_flattens_values_and_rejects_unknown_fields() {
         serde_json::from_value::<ReplaceRuntimeSettings>(wire.clone()).unwrap(),
         command
     );
+    for field in [
+        "openai_oauth_guardian_review_model",
+        "openai_request_country",
+        "reset_credit_on_low_weekly_quota",
+    ] {
+        let mut incomplete = wire.clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<ReplaceRuntimeSettings>(incomplete.clone()).is_err());
+        incomplete[field] = Value::Null;
+        assert!(serde_json::from_value::<ReplaceRuntimeSettings>(incomplete).is_err());
+    }
     wire["unexpected_setting"] = json!(true);
     assert!(serde_json::from_value::<ReplaceRuntimeSettings>(wire).is_err());
 }
@@ -667,8 +718,6 @@ async fn admin_auth_should_accept_a_configured_request_id_header_name() {
 
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
-    // 部署把 api.request_id_header 改名后，注入的 header 不再叫 x-request-id；
-    // 管理请求仍须拿到请求上下文，而不是退化为 500
     let custom = HeaderName::from_static("x-trace-id");
     let app = app(fixture.state()).layer(SetRequestIdLayer::new(custom, MakeRequestUuid));
     let unlabelled = Request::builder()
@@ -867,33 +916,19 @@ async fn settings_update_rejects_unknown_fields_without_writing() {
     assert_eq!(*fixture.settings.settings.lock().unwrap(), initial);
 }
 
-#[test]
-fn global_profile_can_be_omitted_but_cannot_be_cleared() {
-    for field in ["openaiClientProfile", "xaiClientProfile"] {
-        let mut body = update_body();
-        body.as_object_mut().unwrap().remove(field);
-        assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body.clone()).is_ok());
-        body[field] = json!(null);
-        assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body.clone()).is_err());
-        body[field] = json!({"versionMode":"latest"});
-        assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body).is_ok());
-    }
-}
-
 #[tokio::test]
-async fn generic_global_profiles_decode_native_providers_and_reject_legacy_conflicts() {
-    let mut body = update_body();
-    body["providerRequestProfiles"] = json!({
-        "openai":{"preset":"desktop"},
-        "xai":{"preset":"managed"},
-    });
-    body["openaiClientProfile"] = json!({"preset":"desktop"});
-    let decoded = serde_json::from_value::<UpdateRuntimeSettingsRequest>(body.clone()).unwrap();
-    assert!(decoded.provider_request_profiles.contains_key("xai"));
-
-    body["openaiClientProfile"] = json!({"preset":"cli"});
+async fn global_profiles_map_only_updates_submitted_providers() {
     let fixture = AdminTestFixture::new().await;
     fixture.auth.insert_session("valid-session");
+    {
+        let mut settings = fixture.settings.settings.lock().unwrap();
+        settings.request_profiles = serde_json::from_value(json!({
+            "openai":{"preset":"desktop"}, "xai":{"versionMode":"latest"}
+        }))
+        .unwrap();
+    }
+    let mut body = update_body();
+    body["providerRequestProfiles"] = json!({"xai":null});
     let response = app(fixture.state())
         .oneshot(request(
             Method::POST,
@@ -902,7 +937,12 @@ async fn generic_global_profiles_decode_native_providers_and_reject_legacy_confl
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = response_json(response).await;
+    assert_eq!(
+        saved["data"]["providerRequestProfiles"],
+        json!({"openai":{"preset":"desktop"}})
+    );
 }
 
 #[tokio::test]
@@ -1379,6 +1419,99 @@ async fn settings_update_rejects_a_stale_version_without_replacing_the_saved_val
         response_json(retry).await["data"]["refreshMarginSeconds"],
         9999
     );
+}
+
+#[tokio::test]
+async fn runtime_settings_reject_incomplete_and_stale_replacements() {
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    let read = || app(fixture.state()).oneshot(request(Method::GET, "/api/admin/settings", None));
+    let save = |body| {
+        app(fixture.state()).oneshot(request(
+            Method::POST,
+            "/api/admin/settings/update",
+            Some(body),
+        ))
+    };
+    let initial = response_json(read().await.unwrap()).await["data"].clone();
+    assert_eq!(initial["openaiOauthGuardianReviewModel"], true);
+    assert_eq!(
+        initial["openaiRequestCountry"],
+        json!({"mode":"follow_location"})
+    );
+    let mut body = update_body();
+    body["configRevision"] = initial["configRevision"].clone();
+    body["openaiOauthGuardianReviewModel"] = json!(false);
+    body["openaiRequestCountry"] = json!({"mode":"custom","country":"CA"});
+    body["resetCreditOnLowWeeklyQuota"] = json!(true);
+    let response = save(body.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = response_json(response).await["data"].clone();
+    assert_eq!(saved["resetCreditOnLowWeeklyQuota"], true);
+    assert_eq!(saved["openaiOauthGuardianReviewModel"], false);
+    assert_eq!(saved["openaiRequestCountry"], body["openaiRequestCountry"]);
+
+    for field in [
+        "openaiOauthGuardianReviewModel",
+        "openaiRequestCountry",
+        "resetCreditOnLowWeeklyQuota",
+    ] {
+        let mut incomplete = update_body();
+        incomplete["configRevision"] = saved["configRevision"].clone();
+        incomplete.as_object_mut().unwrap().remove(field);
+        assert_eq!(
+            save(incomplete.clone()).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        incomplete[field] = Value::Null;
+        assert_eq!(
+            save(incomplete).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    body["openaiOauthGuardianReviewModel"] = json!(true);
+    body["openaiRequestCountry"] = json!({"mode":"passthrough"});
+    assert_eq!(
+        save(body.clone()).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let current = response_json(read().await.unwrap()).await["data"].clone();
+    assert_eq!(current, saved);
+    body["configRevision"] = current["configRevision"].clone();
+    let response = save(body).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let changed = response_json(response).await["data"].clone();
+    assert_eq!(changed["openaiOauthGuardianReviewModel"], true);
+    assert_eq!(
+        changed["openaiRequestCountry"],
+        json!({"mode":"passthrough"})
+    );
+}
+
+#[test]
+fn openai_request_settings_validate_modes_and_country_codes() {
+    for invalid in [
+        json!(null),
+        json!({"mode":"custom"}),
+        json!({"mode":"custom","country":"ca"}),
+        json!({"mode":"custom","country":"USA"}),
+        json!({"mode":"custom","country":"国"}),
+        json!({"mode":"follow_location","country":"CA"}),
+        json!({"mode":"passthrough","country":"CA"}),
+        json!({"mode":"default","country":"CA"}),
+        json!({"mode":"unknown"}),
+    ] {
+        let mut body = update_body();
+        body["openaiRequestCountry"] = invalid.clone();
+        if let Ok(request) = serde_json::from_value::<UpdateRuntimeSettingsRequest>(body) {
+            assert!(request.validate().is_err(), "{invalid}");
+        }
+    }
+    for invalid in [json!(null), json!("true"), json!(1)] {
+        let mut body = update_body();
+        body["openaiOauthGuardianReviewModel"] = invalid;
+        assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body).is_err());
+    }
 }
 
 #[tokio::test]

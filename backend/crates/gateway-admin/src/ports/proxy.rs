@@ -32,6 +32,8 @@ pub trait ProxyStore: Send + Sync {
         &self,
         query: ProxyAccountListQuery,
     ) -> AdminStoreResult<ProxyAccountPage>;
+    /// URL 命中目录时沿用已保存出口的启停状态和容量
+    async fn find_by_url(&self, proxy: &OutboundProxy) -> AdminStoreResult<Option<ProxyRecord>>;
     async fn get(&self, id: &str) -> AdminStoreResult<ProxyRecord>;
     /// 仅在账号仍绑定指定代理时解除关联，并清除账号保存的连接地址
     async fn remove_account(
@@ -73,8 +75,14 @@ pub struct ProxyImportReservation {
     pub guard: Box<dyn ProxyImportGuard>,
 }
 
+#[derive(Clone, Copy)]
+pub enum ProbeRoute<'a> {
+    Direct,
+    Deployment,
+    Proxy(&'a OutboundProxy),
+}
+
 #[async_trait]
 pub trait ProxyProbe: Send + Sync {
-    /// 未指定代理时探测服务器直连出口，不继承进程代理环境变量
-    async fn test(&self, proxy: Option<&OutboundProxy>, detect_location: bool) -> ProxyTestResult;
+    async fn test(&self, proxy: ProbeRoute<'_>, detect_location: bool) -> ProxyTestResult;
 }

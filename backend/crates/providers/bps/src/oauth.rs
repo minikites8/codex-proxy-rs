@@ -343,6 +343,7 @@ impl BpsProvider {
         credential.update_connection(connection)?;
         let (mut facts, guard) = self.replacement(&loaded, &credential, true).await?;
         facts.replacement_identity = None;
+        facts.preserve_access_token_expiry = true;
         facts.next_refresh_at = loaded.account.next_refresh_at().map(Into::into);
         Ok(PreparedCredentialRotation::new(facts, guard).preserving_credential_state())
     }
@@ -390,6 +391,7 @@ impl BpsProvider {
                 .map(str::to_owned),
             preserve_profile,
             preserve_credential_state: false,
+            preserve_access_token_expiry: false,
             provider_material: ProviderDocument::new(OpaqueProviderData::new(material)),
             has_refresh_token: credential.refresh_token().is_some(),
             access_token_expires_at: credential.expires_at(),

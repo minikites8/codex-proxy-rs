@@ -76,6 +76,7 @@ impl ProviderLeasePort for Capacity {
                                 last_started_at: None,
                                 quota_reset_at: None,
                                 quota_remaining_rank: None,
+                                quota_reset_windows: None,
                                 cooldown: None,
                                 failure_rate_basis_points: None,
                                 first_output_latency_ms: None,

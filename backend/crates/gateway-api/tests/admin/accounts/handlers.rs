@@ -341,7 +341,7 @@ async fn account_quota_refresh_time_uses_server_clock_and_deployment_timezone() 
         ));
         let future = now + Duration::days(1);
         let future_display = zone.local(future).format("%Y-%m-%d %H:%M:%S").to_string();
-        for (observed_at, expected, legacy) in [
+        for (observed_at, expected, display) in [
             (None, json!(null), "—"),
             (Some(now), json!({ "kind": "just_now" }), "刚刚"),
             (
@@ -389,7 +389,7 @@ async fn account_quota_refresh_time_uses_server_clock_and_deployment_timezone() 
             let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let quota = &value["data"]["items"][0]["quota"];
             assert_eq!(quota["refreshedAtRelative"], expected);
-            assert_eq!(quota["refreshedAtDisplay"], legacy);
+            assert_eq!(quota["refreshedAtDisplay"], display);
             let refreshed_at = quota["refreshedAt"]
                 .as_str()
                 .map(|value| DateTime::parse_from_rfc3339(value).unwrap().to_utc());
@@ -413,7 +413,7 @@ fn account_page_item(
         protection_rules: Vec::new(),
         account: AccountRecord {
             quota_paused: false,
-            quota_limits: Default::default(),
+            quota_settings: Default::default(),
             auto_use_quota_credits: false,
             outbound_proxy_id: None,
             outbound_proxy_enabled: true,
@@ -629,15 +629,26 @@ async fn connection_update_requires_admin_and_validates_before_calling_the_servi
         "groupIds":[],
         "connection":{"baseUrl":"https://api.example.invalid/v1", "transport":"http"}
     });
-    for (authenticated, transport, oauth, expected) in [
-        (false, "http", false, StatusCode::UNAUTHORIZED),
-        (true, "invalid", false, StatusCode::BAD_REQUEST),
+    for (authenticated, transport, oauth, proxy_id, expected) in [
+        (false, "http", false, None, StatusCode::UNAUTHORIZED),
+        (true, "invalid", false, None, StatusCode::BAD_REQUEST),
+        (
+            true,
+            "http",
+            false,
+            Some("proxy_saved"),
+            StatusCode::BAD_REQUEST,
+        ),
         // 夹具没有凭据 Store，合法输入必须进入服务，不能按普通设置静默保存
-        (true, "http", false, StatusCode::SERVICE_UNAVAILABLE),
-        (true, "http", true, StatusCode::SERVICE_UNAVAILABLE),
+        (true, "http", false, None, StatusCode::SERVICE_UNAVAILABLE),
+        (true, "http", true, None, StatusCode::SERVICE_UNAVAILABLE),
     ] {
         let mut input = input.clone();
         input["connection"]["transport"] = serde_json::json!(transport);
+        input["outboundProxyUrl"] = serde_json::json!("socks5h://proxy.example.invalid:1080");
+        if let Some(id) = proxy_id {
+            input["outboundProxyId"] = serde_json::json!(id);
+        }
         if oauth {
             input["connection"]
                 .as_object_mut()

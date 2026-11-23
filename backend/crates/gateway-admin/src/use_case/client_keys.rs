@@ -1,11 +1,12 @@
 //! Client API Key 管理用例
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use gateway_core::{
-    engine::budget::ClientBudgetStatus, policy::ClientApiKeyId, runtime::SnapshotControl,
+    account::OpaqueProviderData, engine::budget::ClientBudgetStatus, policy::ClientApiKeyId,
+    routing::ProviderKind, runtime::SnapshotControl,
 };
 use rand_core::{OsRng, RngCore as _};
 use uuid::Uuid;
@@ -14,15 +15,17 @@ use crate::{
     model::{
         AdminError, MutationContext,
         client_keys::{
-            ClientKeyBudgetMutationOrigin, ClientKeyBudgetWindow, ClientKeyBudgetWindowPeriod,
-            ClientKeyCursorValue, ClientKeyListQuery, ClientKeyMutation, ClientKeyPage,
-            ClientKeyRecord, ClientKeySecret, ClientKeySortField, CreateClientKey,
-            CreatedClientKey, DeleteClientKey, NewClientKey, ResetClientKeyBudget,
-            SetClientKeyBudgetWindow, SetClientKeyEnabled, UpdateClientKey,
+            BatchUpdateClientKeys, BudgetReferenceAccountPage, ClientKeyBudgetMutationOrigin,
+            ClientKeyBudgetWindow, ClientKeyBudgetWindowPeriod, ClientKeyCursorValue,
+            ClientKeyListQuery, ClientKeyMutation, ClientKeyPage, ClientKeyRecord, ClientKeySecret,
+            ClientKeySortField, CreateClientKey, CreatedClientKey, DeleteClientKey, NewClientKey,
+            ResetClientKeyBudget, SetClientKeyBudgetWindow, SetClientKeyEnabled, UpdateClientKey,
             UpdateClientKeyBudgetLimits,
         },
     },
-    ports::store::{AdminStoreError, AdminStoreErrorKind, ClientKeyStore},
+    ports::store::{
+        AdminStoreError, AdminStoreErrorKind, BatchClientKeyProfileMerger, ClientKeyStore,
+    },
 };
 
 use super::{map_store_error, publish_committed};
@@ -30,6 +33,13 @@ use super::{map_store_error, publish_committed};
 /// API 消费的 Client Key 管理服务
 #[async_trait]
 pub trait ClientKeyService: Send + Sync {
+    async fn budget_reference_accounts(
+        &self,
+        id: &gateway_core::policy::ClientApiKeyId,
+        search: &str,
+        after: &str,
+    ) -> Result<BudgetReferenceAccountPage, AdminError>;
+
     async fn budget_window(
         &self,
         id: &ClientApiKeyId,
@@ -55,6 +65,11 @@ pub trait ClientKeyService: Send + Sync {
         context: &MutationContext,
         command: UpdateClientKey,
     ) -> Result<ClientKeyMutation, AdminError>;
+    async fn batch_update(
+        &self,
+        context: &MutationContext,
+        command: BatchUpdateClientKeys,
+    ) -> Result<crate::model::Revision, AdminError>;
     async fn set_enabled(
         &self,
         context: &MutationContext,
@@ -99,10 +114,123 @@ impl DefaultClientKeyService {
             providers,
         }
     }
+
+    fn validate_profile(
+        &self,
+        kind: &ProviderKind,
+        profile: &OpaqueProviderData,
+    ) -> Result<(), AdminError> {
+        self.providers
+            .require(kind)
+            .and_then(|provider| provider.preview_key_client_profile(profile, None))
+            .map(|_| ())
+            .map_err(|error| super::map_provider_error(error, "client profile"))
+    }
+
+    fn batch_profile_merger(
+        &self,
+        command: &BatchUpdateClientKeys,
+    ) -> Result<BatchClientKeyProfileMerger, AdminError> {
+        let mut kinds = command
+            .request_profile_override_updates
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let seed_kind = ProviderKind::new("openai").expect("static Provider kind is valid");
+        if command.installation_seed.is_some() {
+            kinds.insert(seed_kind.clone());
+        }
+        let mut changes = Vec::with_capacity(kinds.len());
+        for kind in kinds {
+            let provider = self
+                .providers
+                .require(&kind)
+                .map_err(|error| super::map_provider_error(error, "client profile"))?;
+            let update = command.request_profile_override_updates.get(&kind).cloned();
+            let seed = if kind == seed_kind {
+                command.installation_seed
+            } else {
+                None
+            };
+            // 先校验输入，行锁内只依据各把密钥的现值完成合并
+            if let Some(Some(profile)) = update.as_ref() {
+                provider
+                    .merge_batch_key_profile(None, update.as_ref(), seed)
+                    .and_then(|_| provider.preview_key_client_profile(profile, None))
+                    .map_err(|error| super::map_provider_error(error, "client profile"))?;
+            }
+            changes.push((kind, provider, update, seed));
+        }
+        Ok(Box::new(move |profiles| {
+            for (kind, provider, update, seed) in &changes {
+                let next = provider
+                    .merge_batch_key_profile(profiles.get(kind), update.as_ref(), *seed)
+                    .map_err(|error| {
+                        AdminStoreError::new(
+                            AdminStoreErrorKind::Invalid,
+                            "client profile",
+                            "invalid stored client profile",
+                        )
+                        .with_source(error)
+                    })?;
+                if let Some(profile) = next {
+                    profiles.insert(kind.clone(), profile);
+                } else {
+                    profiles.remove(kind);
+                }
+            }
+            Ok(())
+        }))
+    }
 }
 
 #[async_trait]
 impl ClientKeyService for DefaultClientKeyService {
+    async fn batch_update(
+        &self,
+        context: &MutationContext,
+        command: BatchUpdateClientKeys,
+    ) -> Result<crate::model::Revision, AdminError> {
+        if command.ids.is_empty()
+            || command.ids.len() > 1000
+            || command
+                .ids
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != command.ids.len()
+        {
+            return Err(AdminError::invalid("请选择 1 至 1000 个不同的 API Key"));
+        }
+        if !command.has_changes() {
+            return Err(AdminError::invalid("请至少选择一项要修改的密钥设置"));
+        }
+        if let Some(groups) = &command.group_ids {
+            crate::model::client_keys::validate_group_ids(groups)
+                .map_err(|_| AdminError::invalid("API Key 分组不合法"))?;
+        }
+        let merge_profiles = self.batch_profile_merger(&command)?;
+        let revision = self
+            .store
+            .batch_update_client_keys(command, merge_profiles, context)
+            .await
+            .map_err(|error| map_store_error(error, "client API key"))?;
+        publish_committed(self.snapshot.as_ref(), revision).await?;
+        Ok(revision)
+    }
+
+    async fn budget_reference_accounts(
+        &self,
+        id: &gateway_core::policy::ClientApiKeyId,
+        search: &str,
+        after: &str,
+    ) -> Result<BudgetReferenceAccountPage, AdminError> {
+        self.store
+            .budget_reference_accounts(id, search.trim(), after)
+            .await
+            .map_err(|error| map_store_error(error, "client API key"))
+    }
+
     async fn budget_window(
         &self,
         id: &ClientApiKeyId,
@@ -141,7 +269,11 @@ impl ClientKeyService for DefaultClientKeyService {
     }
 
     async fn budget(&self, id: &ClientApiKeyId) -> Result<ClientBudgetStatus, AdminError> {
-        self.get(id).await.map(|key| key.budget)
+        self.store
+            .client_key_budget(id)
+            .await
+            .map_err(|error| map_store_error(error, "client API key"))?
+            .ok_or_else(|| AdminError::not_found("API Key 不存在"))
     }
 
     async fn update_budget_limits(
@@ -203,10 +335,7 @@ impl ClientKeyService for DefaultClientKeyService {
         crate::model::client_keys::validate_group_ids(&command.group_ids)
             .map_err(|_| AdminError::invalid("API Key 分组不合法"))?;
         for (provider, profile) in &command.request_profile_overrides {
-            self.providers
-                .require(provider)
-                .and_then(|provider| provider.preview_key_client_profile(profile, None))
-                .map_err(|error| super::map_provider_error(error, "client profile"))?;
+            self.validate_profile(provider, profile)?;
         }
         validate_peer_sharing(command.peer_sharing, &command.group_ids)?;
         let id = ClientApiKeyId::new(format!("key_{}", Uuid::now_v7().simple()))
@@ -250,10 +379,7 @@ impl ClientKeyService for DefaultClientKeyService {
             .map_err(|_| AdminError::invalid("API Key 分组不合法"))?;
         for (provider, profile) in &command.request_profile_override_updates {
             if let Some(profile) = profile {
-                self.providers
-                    .require(provider)
-                    .and_then(|provider| provider.preview_key_client_profile(profile, None))
-                    .map_err(|error| super::map_provider_error(error, "client profile"))?;
+                self.validate_profile(provider, profile)?;
             }
         }
         if let Some(sharing) = command.peer_sharing {
@@ -314,7 +440,6 @@ impl ClientKeyService for DefaultClientKeyService {
 
 fn map_client_key_write_error(error: AdminStoreError) -> AdminError {
     match error.kind() {
-        AdminStoreErrorKind::DuplicateName => AdminError::conflict("名称已存在"),
         AdminStoreErrorKind::Conflict => AdminError::conflict("API Key 已存在，请使用其他密钥"),
         _ => map_store_error(error, "client API key"),
     }

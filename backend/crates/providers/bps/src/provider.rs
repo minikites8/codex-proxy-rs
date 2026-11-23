@@ -322,6 +322,10 @@ impl BpsProvider {
                             Some(model),
                             &candidates,
                             &mut selection,
+                            gateway_core::engine::policy::AccountScheduleOwnership {
+                                pinned_account: context.required_account(),
+                                ..Default::default()
+                            },
                         )
                         .await
                     {

@@ -43,7 +43,7 @@ use super::websocket::{
 
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const UPSTREAM_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-const X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY: &str =
+pub(super) const X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY: &str =
     "x-codex-ws-stream-request-start-ms";
 type ReqwestClientCacheKey = (Option<String>, String, Duration);
 type ReqwestClientCache = Mutex<HashMap<ReqwestClientCacheKey, Client>>;
@@ -82,17 +82,11 @@ pub(super) fn build_account_http_client_with_timeout(
     }
 
     // 连接池与 TCP、HTTP/2 保活沿用官方 Core 的 reqwest 默认值
-    let mut builder = Client::builder()
-        .no_proxy()
+    let builder = gateway_egress::http_client(proxy)
+        .map_err(|_| CustomCaError::ProxyConfiguration)?
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(timeout)
         .connector_layer(super::connection::ConnectionLayer);
-    if let Some(proxy) = proxy {
-        builder = builder.proxy(
-            reqwest::Proxy::all(proxy.expose_url())
-                .map_err(|_| CustomCaError::ProxyConfiguration)?,
-        );
-    }
     let client = build_reqwest_client_with_custom_ca(builder)?;
     let mut clients = cache
         .lock()
@@ -110,7 +104,7 @@ fn egress_key(account_id: &str, proxy: Option<&gateway_core::account::OutboundPr
     hash.update([0]);
     hash.update(
         proxy
-            .map_or("direct", |proxy| proxy.expose_url())
+            .map_or("deployment", |proxy| proxy.expose_url())
             .as_bytes(),
     );
     hex::encode(hash.finalize())
@@ -478,10 +472,6 @@ pub struct CodexRequestContext<'a> {
     pub turn_state: Option<&'a str>,
     /// 客户端 turn metadata；其中 installation ID 已按当前账号处理
     pub turn_metadata: Option<&'a str>,
-    /// x-codex-beta-features 头值
-    pub beta_features: Option<&'a str>,
-    /// x-responsesapi-include-timing-metrics 头值
-    pub include_timing_metrics: Option<&'a str>,
     /// 下游 `version` 扩展头；存在时上游值由 Desktop 版本画像统一生成
     pub version: Option<&'a str>,
     /// 客户端 window ID
@@ -498,8 +488,6 @@ pub struct CodexRequestContext<'a> {
     pub thread_id: Option<&'a str>,
     /// 客户端逻辑 request ID；缺失时使用代理请求 ID
     pub client_request_id: Option<&'a str>,
-    /// 客户端 turn ID
-    pub turn_id: Option<&'a str>,
     /// 账号亲和选择结果；仅用于结构化遥测，不参与 transport 决策
     pub account_selection: CodexAccountSelectionTelemetry<'a>,
 }
@@ -520,8 +508,6 @@ impl<'a> CodexRequestContext<'a> {
             request_id,
             turn_state: None,
             turn_metadata: None,
-            beta_features: None,
-            include_timing_metrics: None,
             version: None,
             codex_window_id: None,
             parent_thread_id: None,
@@ -530,7 +516,6 @@ impl<'a> CodexRequestContext<'a> {
             session_id: None,
             thread_id: None,
             client_request_id: None,
-            turn_id: None,
             account_selection: CodexAccountSelectionTelemetry::NONE,
         }
     }
@@ -710,10 +695,11 @@ pub struct CodexBackendClient {
     pub(super) timezone: gateway_core::time::DeploymentTimeZone,
     pub(super) connection_budget: Option<gateway_core::engine::connection::ConnectionBudget>,
     pub(super) client: Client,
-    pub(super) direct_client: Client,
+    pub(super) default_client: Client,
     pub(super) base_url: String,
     pub(super) official_base_url: String,
     pub(super) protocol: OpenAiUpstreamProtocol,
+    pub(super) fedramp_routing: bool,
     pub(super) profile: CodexWireProfileState,
     pub(super) websocket_pool: Option<Arc<CodexWebSocketPool>>,
     pub(super) websocket_origin_breaker: WebSocketOriginBreaker,
@@ -748,7 +734,7 @@ impl CodexBackendClient {
             privacy: None,
             timezone: Default::default(),
             connection_budget: None,
-            direct_client: client.clone(),
+            default_client: client.clone(),
             client,
             websocket_origin_key: websocket_origin_key(&base_url),
             outbound_proxy: None,
@@ -758,6 +744,7 @@ impl CodexBackendClient {
             base_url,
             official_base_url: super::endpoints::OFFICIAL_CODEX_BASE_URL.to_owned(),
             protocol: OpenAiUpstreamProtocol::Codex,
+            fedramp_routing: false,
             profile,
             websocket_pool: None,
             websocket_origin_breaker: WebSocketOriginBreaker::default(),
@@ -867,21 +854,24 @@ impl CodexBackendClient {
         fallback.send().await.map_err(CodexClientError::HttpJson)
     }
 
-    pub(crate) fn with_responses_api_base_url(mut self, base_url: Option<&str>) -> Self {
-        if let Some(base_url) = base_url {
-            self.base_url = base_url.trim_end_matches('/').to_owned();
-            self.protocol = OpenAiUpstreamProtocol::ResponsesApi;
-            self.websocket_origin_key = format!(
-                "{}:{}",
-                websocket_origin_key(&self.base_url),
-                self.egress_key
-            );
-        }
+    pub(crate) fn with_fedramp_routing(mut self, enabled: bool) -> Self {
+        self.fedramp_routing = enabled;
+        self
+    }
+
+    pub(crate) fn with_responses_api_base_url(mut self, base_url: &str) -> Self {
+        self.base_url = base_url.trim_end_matches('/').to_owned();
+        self.protocol = OpenAiUpstreamProtocol::ResponsesApi;
+        self.websocket_origin_key = format!(
+            "{}:{}",
+            websocket_origin_key(&self.base_url),
+            self.egress_key
+        );
         self
     }
 
     pub(crate) fn with_messages_api_base_url(self, base_url: &str) -> Self {
-        let mut client = self.with_responses_api_base_url(Some(base_url));
+        let mut client = self.with_responses_api_base_url(base_url);
         client.protocol = OpenAiUpstreamProtocol::MessagesApi;
         client
     }
@@ -891,6 +881,7 @@ impl CodexBackendClient {
         account: &gateway_core::account::ProviderAccount,
     ) -> Result<Self, CodexClientError> {
         let mut client = self.clone();
+        client.fedramp_routing = false;
         client.outbound_proxy = account.outbound_proxy().cloned();
         client.egress_key = egress_key(account.id().as_str(), account.outbound_proxy());
         if account.authentication_kind() == crate::CODEX_AUTHENTICATION_KIND_API_KEY {
@@ -910,7 +901,7 @@ impl CodexBackendClient {
         client.client = if account.outbound_proxy().is_some() {
             build_account_http_client(account.id().as_str(), account.outbound_proxy())?
         } else {
-            self.direct_client.clone()
+            self.default_client.clone()
         };
         Ok(client)
     }
@@ -1100,7 +1091,10 @@ pub(super) async fn http_json_upstream_error(
 // 请求辅助函数
 // ---------------------------------------------------------------------------
 
-pub(super) fn websocket_upstream_request(request: &CodexResponsesRequest) -> CodexResponsesRequest {
+pub(super) fn websocket_upstream_request(
+    request: &CodexResponsesRequest,
+    start_ms: &str,
+) -> CodexResponsesRequest {
     let mut request = request.clone();
     // 上游通过流式事件执行，下游仍按客户端原来的偏好返回响应
     if !request.stream() {
@@ -1108,11 +1102,11 @@ pub(super) fn websocket_upstream_request(request: &CodexResponsesRequest) -> Cod
             .body_mut()
             .insert("stream".to_owned(), Value::Bool(true));
     }
-    project_websocket_client_metadata(&mut request);
+    project_websocket_client_metadata(&mut request, start_ms);
     request
 }
 
-fn project_websocket_client_metadata(request: &mut CodexResponsesRequest) {
+fn project_websocket_client_metadata(request: &mut CodexResponsesRequest, start_ms: &str) {
     let mut metadata = match request.client_metadata() {
         Some(Value::Object(metadata)) => metadata.clone(),
         None => Map::new(),
@@ -1137,12 +1131,12 @@ fn project_websocket_client_metadata(request: &mut CodexResponsesRequest) {
     }
     metadata.insert(
         X_CODEX_WS_STREAM_REQUEST_START_MS_CLIENT_METADATA_KEY.to_string(),
-        Value::String(now_unix_timestamp_millis().to_string()),
+        Value::String(start_ms.to_owned()),
     );
     request.set_client_metadata(Some(Value::Object(metadata)));
 }
 
-fn now_unix_timestamp_millis() -> u128 {
+pub(super) fn now_unix_timestamp_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())

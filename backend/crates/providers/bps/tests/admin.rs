@@ -324,7 +324,11 @@ async fn account_transport_configuration_uses_default_and_prepares_isolated_upda
                 .await
                 .unwrap();
             let facts = prepared.facts();
-            assert!(facts.preserve_profile && facts.preserve_credential_state);
+            assert!(
+                facts.preserve_profile
+                    && facts.preserve_credential_state
+                    && facts.preserve_access_token_expiry
+            );
             assert_eq!(facts.replacement_identity, None);
             let mut expected_material = material.clone();
             expected_material["transport"] = transport.into();

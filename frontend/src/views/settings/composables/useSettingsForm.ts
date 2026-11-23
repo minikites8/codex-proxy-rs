@@ -1,6 +1,6 @@
 import type { ProtectionDraft } from '../components/error-protection/form'
 import type { rotationOptions } from '../constants'
-import type { AccountAffinity, CodexPrivacyPolicy, SmartSchedulingConfig } from '@/api'
+import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, ResetWindowWeights, SmartSchedulingConfig } from '@/api'
 import type { ProviderRequestProfiles, ProviderRequestProfileUpdates } from '@/api/modules/settings/profiles'
 import { cloneDeep, isEqual } from 'es-toolkit'
 import { computed, reactive, ref, shallowRef } from 'vue'
@@ -27,11 +27,15 @@ export function useSettingsForm() {
   const error = shallowRef('')
   const mappings = ref<Array<{ requestedModel: string, upstreamModel: string }>>([])
   const smartSchedulingDefaults = shallowRef<SmartSchedulingConfig>()
+  const quotaResetWindowWeightsDefaults = shallowRef<ResetWindowWeights>()
   const form = reactive({
     configRevision: 0,
     smartScheduling: undefined as SmartSchedulingConfig | undefined,
+    quotaResetWindowWeights: undefined as ResetWindowWeights | undefined,
     providerRequestProfiles: {} as ProviderRequestProfiles,
     codexPrivacyPolicy: { enabled: false, onError: 'skip_rule', rules: [] } as CodexPrivacyPolicy,
+    openaiOauthGuardianReviewModel: true,
+    openaiRequestCountry: { mode: 'follow_location' } as OpenAiRequestCountry,
     requestLocationEnabled: false,
     requestLocation: {
       country: '',
@@ -71,7 +75,7 @@ export function useSettingsForm() {
       probeModel: '',
     } as ProtectionDraft,
     accountWarmupEnabled: false,
-    accountWarmupCron: '',
+    accountWarmupCron: [] as string[],
     accountWarmupModel: '',
     resetCreditOnLowWeeklyQuota: false,
     resetCreditLeadMinutes: 10 as number | null,
@@ -131,6 +135,8 @@ export function useSettingsForm() {
   function applySettings(data: Awaited<ReturnType<typeof getSettings>>) {
     form.codexPrivacyPolicy = cloneDeep(data.codexPrivacyPolicy)
     form.configRevision = data.configRevision
+    form.openaiOauthGuardianReviewModel = data.openaiOauthGuardianReviewModel
+    form.openaiRequestCountry = data.openaiRequestCountry
     form.requestLocationEnabled = data.requestLocationEnabled
     form.requestLocation = { ...data.requestLocation }
     form.refreshMarginSeconds = data.refreshMarginSeconds
@@ -149,6 +155,8 @@ export function useSettingsForm() {
     form.responsesMaxDecompressedBodyMiB = data.responsesMaxDecompressedBodyBytes / MIB
 
     form.smartScheduling = { ...data.smartScheduling }
+    form.quotaResetWindowWeights = { ...data.quotaResetWindowWeights }
+    quotaResetWindowWeightsDefaults.value = { ...data.quotaResetWindowWeightsDefaults }
     smartSchedulingDefaults.value = { ...data.smartSchedulingDefaults }
     form.rotationStrategy = data.rotationStrategy
     form.minCodexDesktopVersion = data.minCodexDesktopVersion ?? ''
@@ -162,7 +170,9 @@ export function useSettingsForm() {
       probeModel: data.accountErrorProtection.probeModel ?? '',
     }
     form.accountWarmupEnabled = data.accountWarmupEnabled
-    form.accountWarmupCron = data.accountWarmupCron ?? ''
+    form.accountWarmupCron = data.accountWarmupCron
+      ? data.accountWarmupCron.split(';')
+      : []
     form.accountWarmupModel = data.accountWarmupModel ?? ''
     form.resetCreditOnLowWeeklyQuota = data.resetCreditOnLowWeeklyQuota
     form.resetCreditLeadMinutes = data.resetCreditLeadMinutes
@@ -240,7 +250,8 @@ export function useSettingsForm() {
 
   async function saveSettings() {
     const smartScheduling = form.smartScheduling
-    if (!smartScheduling)
+    const quotaResetWindowWeights = form.quotaResetWindowWeights
+    if (!smartScheduling || !quotaResetWindowWeights)
       return
     const savedSettings = saved.value
     if (saving.value || loading.value || detectingLocation.value || !savedSettings)
@@ -259,8 +270,15 @@ export function useSettingsForm() {
           form.providerRequestProfiles,
         ),
         codexPrivacyPolicy: cloneDeep(form.codexPrivacyPolicy),
+        openaiRequestCountry: form.openaiRequestCountry.mode === 'custom'
+          ? {
+              mode: 'custom',
+              country: form.openaiRequestCountry.country.trim().toUpperCase(),
+            }
+          : { mode: form.openaiRequestCountry.mode },
         requestLocationEnabled: form.requestLocationEnabled,
         requestLocation,
+        openaiOauthGuardianReviewModel: form.openaiOauthGuardianReviewModel,
         modelMappings: Object.fromEntries(mappings.value.map(row => [
           row.requestedModel.trim(),
           row.upstreamModel.trim(),
@@ -281,6 +299,7 @@ export function useSettingsForm() {
         responsesMaxDecompressedBodyBytes: responsesMaxDecompressedBodyMiB! * MIB,
         rotationStrategy: rotationStrategy as RotationStrategy,
         smartScheduling: { ...smartScheduling },
+        quotaResetWindowWeights: { ...quotaResetWindowWeights },
         minCodexDesktopVersion: form.minCodexDesktopVersion.trim() || null,
         minCodexCliVersion: form.minCodexCliVersion.trim() || null,
         usageRetentionDays: usageRetentionDays!,
@@ -294,7 +313,7 @@ export function useSettingsForm() {
           probeModel: trimProtectionText(form.accountErrorProtection.probeModel) || null,
         },
         accountWarmupEnabled: form.accountWarmupEnabled,
-        accountWarmupCron: form.accountWarmupCron.trim(),
+        accountWarmupCron: form.accountWarmupCron.join(';'),
         accountWarmupModel: form.accountWarmupModel.trim() || null,
         resetCreditOnLowWeeklyQuota: form.resetCreditOnLowWeeklyQuota,
         resetCreditLeadMinutes: (form.resetCreditOnLowWeeklyQuota ? savedSettings.form.resetCreditLeadMinutes : resetCreditLeadMinutes)!,
@@ -325,6 +344,7 @@ export function useSettingsForm() {
     error,
     form,
     smartSchedulingDefaults,
+    quotaResetWindowWeightsDefaults,
     mappings,
     addMapping,
     updateMapping,

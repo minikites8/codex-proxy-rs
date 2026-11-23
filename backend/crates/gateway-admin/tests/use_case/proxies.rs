@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use gateway_admin::{
     model::{MutationContext, Revision, proxies::*},
     ports::{
-        proxy::{ProxyProbe, ProxyStore},
+        proxy::{ProbeRoute, ProxyProbe, ProxyStore},
         store::AdminStoreResult,
     },
 };
@@ -79,6 +79,17 @@ impl ProxyStore for TestProxies {
             page: query.page,
             page_size: query.page_size.get(),
         })
+    }
+    async fn find_by_url(
+        &self,
+        proxy: &gateway_core::account::OutboundProxy,
+    ) -> AdminStoreResult<Option<ProxyRecord>> {
+        Ok(self
+            .record
+            .iter()
+            .chain(self.records.iter())
+            .find(|r| r.proxy.expose_url() == proxy.expose_url())
+            .cloned())
     }
     async fn get(&self, id: &str) -> AdminStoreResult<ProxyRecord> {
         let mut record = self
@@ -226,7 +237,7 @@ async fn plugin_proxy_connection_requires_enabled_configuration_without_account_
 
 #[async_trait]
 impl ProxyProbe for TestProxies {
-    async fn test(&self, _: Option<&OutboundProxy>, _: bool) -> ProxyTestResult {
+    async fn test(&self, _: ProbeRoute<'_>, _: bool) -> ProxyTestResult {
         panic!("unexpected proxy probe")
     }
 }
@@ -238,7 +249,13 @@ async fn authorization_uses_selected_proxy_regardless_of_probe_status() {
     use std::sync::Arc;
 
     for kind in ["openai", "xai"] {
-        for probe_success in [None, Some(false), Some(true)] {
+        for (probe_success, enabled, by_url) in [
+            (None, true, false),
+            (Some(false), true, false),
+            (Some(true), true, false),
+            (None, true, true),
+            (Some(true), false, true),
+        ] {
             let events = events();
             let now = chrono::Utc::now();
             let services = super::AdminHarness::new()
@@ -246,7 +263,7 @@ async fn authorization_uses_selected_proxy_regardless_of_probe_status() {
                 .accounts(FakeAccountStore::new(kind, events.clone()))
                 .proxies(Arc::new(TestProxies {
                     record: Some(ProxyRecord {
-                        enabled: true,
+                        enabled,
                         auto_location: false,
                         detected_location: None,
                         location: None,
@@ -273,26 +290,31 @@ async fn authorization_uses_selected_proxy_regardless_of_probe_status() {
                 .build()
                 .await;
             let command = StartAuthorization {
-                outbound_proxy: Some(AccountProxySelection::Saved("proxy_oauth".to_owned())),
+                outbound_proxy: Some(if by_url {
+                    AccountProxySelection::Url(
+                        OutboundProxy::parse("http://127.0.0.1:8080").unwrap(),
+                    )
+                } else {
+                    AccountProxySelection::Saved("proxy_oauth".to_owned())
+                }),
                 context: context("oauth-proxy-status"),
                 name: "授权账号".to_owned(),
                 reauthorization: None,
             };
-            let result = if kind == "openai" {
-                services
-                    .credentials()
-                    .for_provider(&gateway_core::routing::ProviderKind::new("openai").unwrap())
-                    .unwrap()
-                    .start_authorization(command)
-                    .await
-            } else {
-                services
-                    .credentials()
-                    .for_provider(&gateway_core::routing::ProviderKind::new("xai").unwrap())
-                    .unwrap()
-                    .start_authorization(command)
-                    .await
-            };
+            let result = services
+                .credentials()
+                .for_provider(&gateway_core::routing::ProviderKind::new(kind).unwrap())
+                .unwrap()
+                .start_authorization(command)
+                .await;
+            if !enabled {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    gateway_admin::model::AdminErrorKind::Invalid
+                );
+                assert!(recorded(&events).is_empty());
+                continue;
+            }
             assert!(result.is_ok(), "{kind}, {probe_success:?}: {result:?}");
             assert_eq!(recorded(&events), ["provider.start_authorization"]);
         }
@@ -488,7 +510,7 @@ impl Drop for ActiveProbe<'_> {
 
 #[async_trait]
 impl ProxyProbe for GatedProxyProbe {
-    async fn test(&self, _: Option<&OutboundProxy>, _: bool) -> ProxyTestResult {
+    async fn test(&self, _: ProbeRoute<'_>, _: bool) -> ProxyTestResult {
         self.active
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _active = ActiveProbe(&self.active);
@@ -558,8 +580,8 @@ async fn batch_tests_share_capacity_preserve_order_and_release_slots_on_cancella
         _ = async { receiver.recv().await.unwrap(); receiver.recv().await.unwrap(); } => {}
     }
     assert_eq!(probe.active.load(Ordering::Relaxed), 2);
-    let mut single_a = Box::pin(services.proxies().probe(None, false));
-    let mut single_b = Box::pin(services.proxies().probe(None, false));
+    let mut single_a = Box::pin(services.proxies().probe(ProbeRoute::Direct, false));
+    let mut single_b = Box::pin(services.proxies().probe(ProbeRoute::Direct, false));
     tokio::select! {
         _ = &mut batch => panic!("batch unexpectedly finished"),
         _ = &mut single_a => panic!("single probe unexpectedly finished"),
@@ -570,7 +592,7 @@ async fn batch_tests_share_capacity_preserve_order_and_release_slots_on_cancella
     assert_eq!(
         services
             .proxies()
-            .probe(None, false)
+            .probe(ProbeRoute::Direct, false)
             .await
             .unwrap_err()
             .kind(),
