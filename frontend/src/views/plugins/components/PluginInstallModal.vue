@@ -13,16 +13,16 @@ import type {
   VerifiedPluginArtifact,
   VerifyRemotePluginRequest,
 } from '@/api'
-import { Github } from '@boxicons/vue'
-
 import { ZButton, ZCheckbox, ZDialog, ZForm, ZFormItem, ZInput, ZSegmented, ZTag } from '@codex-proxy/ui'
+
 import { CheckCircle2, Download, FileArchive, Link, PackageOpen } from '@lucide/vue'
 import { useEventListener, useSessionStorage } from '@vueuse/core'
-
 import { isEqual } from 'es-toolkit'
+
 import { computed, nextTick, reactive, shallowRef, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { notification as ZNotification } from '@/utils/notification'
+import { notification as ZNotification } from '@/plugins/notification'
+import { platformIcon } from '@/providers/platformIcons'
 import { formatPluginFileSize, normalizePluginRepository, pluginInstallSelectionKey } from '../utils/model'
 import { selectPluginReleaseAsset } from '../utils/updates'
 import PluginAssetPicker from './PluginAssetPicker.vue'
@@ -96,7 +96,11 @@ const modeOptions = computed(() => ([
     icon: FileArchive,
   },
   { label: 'URL', value: 'url', icon: Link },
-  { label: 'GitHub', value: 'github', icon: Github },
+  {
+    label: 'GitHub',
+    value: 'github',
+    icon: platformIcon('Github'),
+  },
 ]))
 const busy = computed(() => submitting.value || props.saving || props.querying || props.verifying || props.savingCredential)
 const connectionForm = computed(() => props.mode === 'url'
@@ -441,15 +445,6 @@ function githubQueryKey() {
   })
 }
 
-watch(open, (isOpen) => {
-  if (isOpen) {
-    reset()
-  }
-  else {
-    rememberDraft()
-  }
-})
-
 function clearCredentials() {
   credentialDraft.value = null
 }
@@ -493,10 +488,13 @@ watch(
 <template>
   <ZDialog
     v-model="open"
+    destroy-on-close
     :title="updateSource ? t('plugins.installation.updatePlugin') : t('plugins.installation.installPlugin')"
     :description="acceptanceArtifact ? t('plugins.installation.installDescription') : updateSource ? t('plugins.installation.switchDescription') : t('plugins.installation.sourceHelp')"
     width="36rem"
     :show-close="!busy" :close-on-click-modal="!busy" :close-on-press-escape="!busy"
+    @open="reset"
+    @close="rememberDraft"
     @closed="clearCredentials"
   >
     <ZSegmented
@@ -549,7 +547,7 @@ watch(
         <ZFormItem prop="repository" :show-message="Boolean(githubForm.repository.trim())" :label="t('plugins.installation.githubRepository')" required>
           <ZInput v-model="githubForm.repository" :disabled="busy" :aria-label="t('plugins.installation.githubRepository')" :placeholder="t('plugins.installation.repositoryLinkOrOwnerRepo')">
             <template #prefix>
-              <Github class="size-4" />
+              <component :is="platformIcon('Github')" class="size-4" />
             </template>
           </ZInput>
         </ZFormItem>
@@ -583,7 +581,7 @@ watch(
                 {{ t('plugins.installation.digestHelp') }}
               </PluginHelpPopover>
             </template>
-            <ZInput v-model="connectionForm.sha256" :disabled="busy" maxlength="64" :aria-label="t('plugins.installation.shaChecksum')" :placeholder="t('plugins.installation.optionalSha')" class="font-mono [&_input::placeholder]:font-normal" />
+            <ZInput v-model="connectionForm.sha256" :disabled="busy" maxlength="64" :aria-label="t('plugins.installation.shaChecksum')" :placeholder="t('plugins.installation.digestPlaceholder')" class="font-mono [&_input::placeholder]:font-normal" />
           </ZFormItem>
           <PluginSourceProxyField v-model="connectionForm.outboundProxyId" :disabled="busy" />
         </div>
@@ -622,7 +620,7 @@ watch(
               {{ t('plugins.installation.parsingCompleted') }}
             </span>
           </div>
-          <p class="mt-1 mb-0 break-all font-mono text-z-xs text-z-text-secondary" :title="`SHA-256 ${verified.metadata.sha256}`">
+          <p class="mt-1 mb-0 break-all font-mono text-z-xs text-z-text-secondary">
             {{ verified.metadata.pluginId }}
           </p>
         </div>

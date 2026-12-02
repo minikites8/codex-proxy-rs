@@ -37,11 +37,46 @@ async fn response_json(response: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).expect("parse response JSON")
 }
 
+#[test]
+fn backup_settings_report_secret_presence_without_serializing_the_secret() {
+    use gateway_admin::model::backup::BackupSettings;
+    use gateway_api::admin::backups::BackupSettingsView;
+
+    for configured in [false, true] {
+        let settings = BackupSettings {
+            storage_revision: 1,
+            endpoint: None,
+            region: None,
+            bucket: None,
+            access_key_id: None,
+            secret_access_key: configured.then(|| secrecy::SecretString::from("fixture-secret")),
+            prefix: None,
+            force_path_style: false,
+            schedule_enabled: false,
+            cron_expression: None,
+            schedule_timezone: None,
+            retention_days: 0,
+            retention_count: 0,
+            next_run_at: None,
+            last_verified_at: None,
+            updated_at: chrono::Utc::now(),
+        };
+        let response = serde_json::to_value(BackupSettingsView::from((
+            settings,
+            gateway_api::TimePresenter::new(Default::default()),
+        )))
+        .unwrap();
+        assert_eq!(response["secretConfigured"], configured);
+        assert!(response.get("secretAccessKey").is_none());
+        assert!(!response.to_string().contains("fixture-secret"));
+    }
+}
+
 fn update_body() -> Value {
     json!({
         "configRevision": 7,
-        "openaiOauthGuardianReviewModel": true,
-        "openaiRequestCountry": {"mode": "follow_location"},
+        "openaiWebsocketPool": {"maxAgeMs":3300000,"maxConnecting":8,"fastPathBudgetMs":800,"idleTimeoutMs":300000,"streamIdleTimeoutMs":300000},
+        "openaiRequestSettings": {"requestCountry": {"mode":"follow_location"}, "oauthGuardianReviewModel":true,"residency": null, "accountRoutingOverride": null},
         "codexPrivacyPolicy": {"enabled":false,"onError":"skip_rule","rules":[]},
         "requestLocationEnabled": false,
         "requestLocation": {"country":"US", "region":"Ohio", "city":"Piketon", "timezone":"America/New_York"},
@@ -55,9 +90,9 @@ fn update_body() -> Value {
         "maxWaitingPerKey": 0,
         "maxWaitingPerAccount": 0,
         "openaiGuardianReservedConcurrency": 0,
-        "openaiAccountAffinity": "relaxed",
+        "accountAffinity": "relaxed",
         "maxAccountRotations": 3,
-        "openaiSessionAffinityTtlHours": 24,
+        "sessionAffinityTtlHours": 24,
         "keyQueueTimeoutSeconds": 30,
         "accountQueueTimeoutSeconds": 30,
         "switchAccountOnQueueFailure": false,
@@ -71,6 +106,7 @@ fn update_body() -> Value {
         "usageRetentionDays": 31,
         "opsEventRetentionDays": 31,
         "auditRetentionDays": 91,
+        "promptRewriteRules": [],
         "accountErrorProtection": gateway_core::account::AccountErrorProtection::default(),
         "accountWarmupEnabled": false,
         "accountWarmupCron": "0 8 * * *",
@@ -252,6 +288,67 @@ async fn error_protection_rules_round_trip_and_invalid_policy_does_not_replace_t
         loaded["data"]["configRevision"],
         saved["data"]["configRevision"]
     );
+}
+
+#[test]
+fn prompt_rewrite_requires_names_and_prefixes_and_rejects_unknown_fields() {
+    let mut body = update_body();
+    for rule in [
+        json!({"name":"规则", "matchMode":"prefix", "pattern":"prefix", "replacement":"", "unknownField":["xai"]}),
+        json!({"name":"规则", "matchMode":"prefix", "pattern":"", "replacement":""}),
+        json!({"matchMode":"prefix", "pattern":"prefix", "replacement":""}),
+        json!({"name":"规则", "pattern":"prefix", "replacement":""}),
+        json!({"name":"规则", "matchMode":"unknown", "pattern":"prefix", "replacement":""}),
+        json!({"name":"", "matchMode":"prefix", "pattern":"prefix", "replacement":""}),
+        json!({"name":"  ", "matchMode":"prefix", "pattern":"prefix", "replacement":""}),
+    ] {
+        body["promptRewriteRules"] = json!([rule]);
+        assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body.clone()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn prompt_rewrite_preview_uses_runtime_matching_and_rejects_invalid_rules() {
+    let fixture = AdminTestFixture::new().await;
+    fixture.auth.insert_session("valid-session");
+    let mut body = json!({
+        "rule": {"name":"DSH", "matchMode":"regex", "pattern":"(?i)you are (DSH)", "replacement":"Agent $1"},
+        "text":"You are DSH\nKeep this"
+    });
+    let response = app(fixture.state())
+        .oneshot(request(
+            Method::POST,
+            "/api/admin/settings/prompt-rewrite/preview",
+            Some(body.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response_json(response).await["data"],
+        json!({"matched":true,"output":"Agent DSH\nKeep this"})
+    );
+    body["rule"]["pattern"] = json!("[");
+    let response = app(fixture.state())
+        .oneshot(request(
+            Method::POST,
+            "/api/admin/settings/prompt-rewrite/preview",
+            Some(body.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let mut update = update_body();
+    update["promptRewriteRules"] = json!([body["rule"].clone()]);
+    let response = app(fixture.state())
+        .oneshot(request(
+            Method::POST,
+            "/api/admin/settings/update",
+            Some(update),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[test]
@@ -540,8 +637,7 @@ fn settings_service_contract_flattens_values_and_rejects_unknown_fields() {
         command
     );
     for field in [
-        "openai_oauth_guardian_review_model",
-        "openai_request_country",
+        "openai_request_settings",
         "reset_credit_on_low_weekly_quota",
     ] {
         let mut incomplete = wire.clone();
@@ -1027,6 +1123,10 @@ async fn pricing_routes_keep_manual_overrides_during_sync_and_reset_to_source() 
         result["data"]["synced"]["openai"]["gpt-5.4"]["bands"]["standard"]["input"],
         "2.5"
     );
+    assert_eq!(
+        result["data"]["supportedBands"]["openai"],
+        json!(["standard"])
+    );
     assert!(result["data"]["syncedAt"].is_string());
     for _ in 0..2 {
         let response = app.clone().oneshot(request(Method::POST, "/api/admin/settings/pricing/update", Some(json!({
@@ -1434,28 +1534,39 @@ async fn runtime_settings_reject_incomplete_and_stale_replacements() {
         ))
     };
     let initial = response_json(read().await.unwrap()).await["data"].clone();
-    assert_eq!(initial["openaiOauthGuardianReviewModel"], true);
     assert_eq!(
-        initial["openaiRequestCountry"],
-        json!({"mode":"follow_location"})
+        initial["openaiRequestSettings"]["oauthGuardianReviewModel"],
+        true
+    );
+    assert_eq!(
+        initial["openaiRequestSettings"]["requestCountry"],
+        json!({"mode":"default"})
     );
     let mut body = update_body();
     body["configRevision"] = initial["configRevision"].clone();
-    body["openaiOauthGuardianReviewModel"] = json!(false);
-    body["openaiRequestCountry"] = json!({"mode":"custom","country":"CA"});
+    body["openaiRequestSettings"]["oauthGuardianReviewModel"] = json!(false);
+    body["openaiRequestSettings"]["requestCountry"] = json!({"mode":"custom","country":"CA"});
+    body["openaiRequestSettings"]["residency"] = json!("us");
+    body["openaiRequestSettings"]["accountRoutingOverride"] = json!("us_cr");
     body["resetCreditOnLowWeeklyQuota"] = json!(true);
     let response = save(body.clone()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let saved = response_json(response).await["data"].clone();
     assert_eq!(saved["resetCreditOnLowWeeklyQuota"], true);
-    assert_eq!(saved["openaiOauthGuardianReviewModel"], false);
-    assert_eq!(saved["openaiRequestCountry"], body["openaiRequestCountry"]);
+    assert_eq!(
+        saved["openaiRequestSettings"]["oauthGuardianReviewModel"],
+        false
+    );
+    assert_eq!(
+        saved["openaiRequestSettings"]["requestCountry"],
+        body["openaiRequestSettings"]["requestCountry"]
+    );
+    assert_eq!(
+        saved["openaiRequestSettings"],
+        body["openaiRequestSettings"]
+    );
 
-    for field in [
-        "openaiOauthGuardianReviewModel",
-        "openaiRequestCountry",
-        "resetCreditOnLowWeeklyQuota",
-    ] {
+    for field in ["openaiRequestSettings", "resetCreditOnLowWeeklyQuota"] {
         let mut incomplete = update_body();
         incomplete["configRevision"] = saved["configRevision"].clone();
         incomplete.as_object_mut().unwrap().remove(field);
@@ -1469,8 +1580,10 @@ async fn runtime_settings_reject_incomplete_and_stale_replacements() {
             StatusCode::UNPROCESSABLE_ENTITY
         );
     }
-    body["openaiOauthGuardianReviewModel"] = json!(true);
-    body["openaiRequestCountry"] = json!({"mode":"passthrough"});
+    body["openaiRequestSettings"]["oauthGuardianReviewModel"] = json!(true);
+    body["openaiRequestSettings"]["requestCountry"] = json!({"mode":"passthrough"});
+    body["openaiRequestSettings"]["residency"] = Value::Null;
+    body["openaiRequestSettings"]["accountRoutingOverride"] = Value::Null;
     assert_eq!(
         save(body.clone()).await.unwrap().status(),
         StatusCode::CONFLICT
@@ -1481,9 +1594,16 @@ async fn runtime_settings_reject_incomplete_and_stale_replacements() {
     let response = save(body).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let changed = response_json(response).await["data"].clone();
-    assert_eq!(changed["openaiOauthGuardianReviewModel"], true);
     assert_eq!(
-        changed["openaiRequestCountry"],
+        changed["openaiRequestSettings"]["oauthGuardianReviewModel"],
+        true
+    );
+    assert_eq!(
+        changed["openaiRequestSettings"],
+        json!({"requestCountry":{"mode":"passthrough"},"oauthGuardianReviewModel":true,"residency":null,"accountRoutingOverride":null})
+    );
+    assert_eq!(
+        changed["openaiRequestSettings"]["requestCountry"],
         json!({"mode":"passthrough"})
     );
 }
@@ -1502,14 +1622,14 @@ fn openai_request_settings_validate_modes_and_country_codes() {
         json!({"mode":"unknown"}),
     ] {
         let mut body = update_body();
-        body["openaiRequestCountry"] = invalid.clone();
+        body["openaiRequestSettings"]["requestCountry"] = invalid.clone();
         if let Ok(request) = serde_json::from_value::<UpdateRuntimeSettingsRequest>(body) {
             assert!(request.validate().is_err(), "{invalid}");
         }
     }
     for invalid in [json!(null), json!("true"), json!(1)] {
         let mut body = update_body();
-        body["openaiOauthGuardianReviewModel"] = invalid;
+        body["openaiRequestSettings"]["oauthGuardianReviewModel"] = invalid;
         assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body).is_err());
     }
 }
@@ -1567,9 +1687,9 @@ async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_valu
     fixture.auth.insert_session("valid-session");
     let mut body = update_body();
     for (mode, rotations, ttl) in [("relaxed", 0, 1), ("preferred", 3, 24), ("strict", 31, 720)] {
-        body["openaiAccountAffinity"] = json!(mode);
+        body["accountAffinity"] = json!(mode);
         body["maxAccountRotations"] = json!(rotations);
-        body["openaiSessionAffinityTtlHours"] = json!(ttl);
+        body["sessionAffinityTtlHours"] = json!(ttl);
         let response = app(fixture.state())
             .oneshot(request(
                 Method::POST,
@@ -1580,16 +1700,16 @@ async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_valu
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let response = response_json(response).await;
-        assert_eq!(response["data"]["openaiAccountAffinity"], mode);
+        assert_eq!(response["data"]["accountAffinity"], mode);
         assert_eq!(response["data"]["maxAccountRotations"], rotations);
-        assert_eq!(response["data"]["openaiSessionAffinityTtlHours"], ttl);
+        assert_eq!(response["data"]["sessionAffinityTtlHours"], ttl);
         body["configRevision"] = response["data"]["configRevision"].clone();
     }
     let saved = fixture.settings.settings.lock().unwrap().clone();
     // 类型错误沿用 AdminJson 的 422，合法类型越界由字段校验返回 400
     for (field, value, expected_status) in [
         (
-            "openaiAccountAffinity",
+            "accountAffinity",
             json!("unknown"),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
@@ -1604,18 +1724,14 @@ async fn account_affinity_and_rotation_budget_round_trip_and_reject_invalid_valu
             json!(1.5),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
+        ("sessionAffinityTtlHours", json!(0), StatusCode::BAD_REQUEST),
         (
-            "openaiSessionAffinityTtlHours",
-            json!(0),
-            StatusCode::BAD_REQUEST,
-        ),
-        (
-            "openaiSessionAffinityTtlHours",
+            "sessionAffinityTtlHours",
             json!(721),
             StatusCode::BAD_REQUEST,
         ),
         (
-            "openaiSessionAffinityTtlHours",
+            "sessionAffinityTtlHours",
             json!(1.5),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
@@ -1695,5 +1811,66 @@ fn reset_credit_weekly_threshold_accepts_unset_and_zero_to_one_hundred() {
         let mut body = update_body();
         body["resetCreditMaxWeeklyRemainingPercent"] = value;
         assert!(serde_json::from_value::<UpdateRuntimeSettingsRequest>(body).is_err());
+    }
+}
+
+#[test]
+fn openai_request_settings_validate_without_normalizing_values() {
+    for value in [
+        None,
+        Some(""),
+        Some("us"),
+        Some("us_cr"),
+        Some("custom-value"),
+        Some(" US "),
+    ] {
+        let mut body = update_body();
+        body["openaiRequestSettings"]["residency"] = json!(value);
+        body["openaiRequestSettings"]["accountRoutingOverride"] = json!(value);
+        let request: UpdateRuntimeSettingsRequest = serde_json::from_value(body).unwrap();
+        request.validate().unwrap();
+        assert_eq!(
+            request.values.openai_request_settings.residency.as_deref(),
+            value
+        );
+    }
+    for field in ["residency", "accountRoutingOverride"] {
+        for value in ["us\r\nx-injected: true", "us\n", "\0", "国"] {
+            let mut body = update_body();
+            body["openaiRequestSettings"][field] = json!(value);
+            let request: UpdateRuntimeSettingsRequest = serde_json::from_value(body).unwrap();
+            assert!(request.validate().is_err());
+        }
+    }
+}
+
+#[test]
+fn websocket_pool_settings_validate_numeric_boundaries() {
+    for (field, values) in [
+        (
+            "maxAgeMs",
+            vec![json!(0), json!(-1), json!(1.5), Value::Null],
+        ),
+        ("maxConnecting", vec![json!(0), json!(4294967296_u64)]),
+        ("fastPathBudgetMs", vec![json!(0), json!(15001)]),
+        ("idleTimeoutMs", vec![json!(0)]),
+        ("streamIdleTimeoutMs", vec![json!(-1), json!("300000")]),
+    ] {
+        for value in values {
+            let mut body = update_body();
+            body["openaiWebsocketPool"][field] = value;
+            let rejected = match serde_json::from_value::<UpdateRuntimeSettingsRequest>(body) {
+                Ok(request) => request.validate().is_err(),
+                Err(_) => true,
+            };
+            assert!(rejected, "invalid {field}");
+        }
+    }
+    for budget in [1, 15000] {
+        let mut body = update_body();
+        body["openaiWebsocketPool"]["fastPathBudgetMs"] = json!(budget);
+        body["openaiWebsocketPool"]["streamIdleTimeoutMs"] = json!(0);
+        let request: UpdateRuntimeSettingsRequest = serde_json::from_value(body).unwrap();
+        request.validate().unwrap();
     }
 }

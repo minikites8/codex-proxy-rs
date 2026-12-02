@@ -1,6 +1,7 @@
 //! Provider 账号持久化端口
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 
 use crate::error::StoreError;
 use crate::identity::ProviderKind;
@@ -9,8 +10,18 @@ use super::{
     AccountStateChange, CredentialCasOutcome, CredentialCasUpdate, CredentialRevision,
     LoadedCredential, NewProviderAccount, ProviderAccount, ProviderAccountId,
     ProviderAccountUpdate, ProviderRefreshQuery, QuotaAccessChange, QuotaObservation,
-    QuotaObservationTouch, QuotaObservationVersion, QuotaWriteOutcome,
+    QuotaObservationTouch, QuotaObservationVersion, QuotaWriteOutcome, RecentRequestSnapshot,
 };
+
+/// 快照存储只供启动与后台任务使用，数据面不依赖此端口
+pub trait RecentRequestStore: Send + Sync {
+    fn load(&self) -> BoxFuture<'_, Result<Option<RecentRequestSnapshot>, StoreError>>;
+    fn save<'a>(
+        &'a self,
+        snapshot: &'a RecentRequestSnapshot,
+        ttl: std::time::Duration,
+    ) -> BoxFuture<'a, Result<(), StoreError>>;
+}
 
 /// 一个账号最后成功的目录观测；正文由 Provider 解释，归属不能按相同正文合并
 #[derive(Clone)]
@@ -88,9 +99,11 @@ pub trait ProviderAccountStore: Send + Sync {
 
     async fn list_accounts(&self) -> Result<Vec<ProviderAccount>, StoreError>;
 
+    /// 额度维护可包含停用账号，请求调度只读取已启用账号
     async fn list_for_provider(
         &self,
         provider: &ProviderKind,
+        include_disabled: bool,
     ) -> Result<Vec<ProviderAccount>, StoreError>;
 
     /// 只读取指定 Provider 冻结范围内的已启用账号，空范围直接返回空池
@@ -156,6 +169,14 @@ pub trait ProviderAccountStore: Send + Sync {
                 observed_at: quota.observed_at,
             })
             .collect())
+    }
+
+    /// 批量返回在各自额度快照之后有成功生成请求完成的账号
+    async fn accounts_used_since_quota(
+        &self,
+        _snapshots: &[QuotaObservationVersion],
+    ) -> Result<Vec<ProviderAccountId>, StoreError> {
+        Err(StoreError::new(crate::error::StoreErrorKind::InvalidData))
     }
 
     async fn compare_and_swap_quota(

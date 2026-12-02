@@ -228,6 +228,7 @@ pub use gateway_admin::model::observability::AccountRequestBucket as ProviderAcc
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderAccountUsageObservation {
+    pub platform_icon: Option<String>,
     pub account_id: String,
     pub provider_kind: String,
     pub authentication_kind: String,
@@ -383,9 +384,12 @@ pub struct DiagnosticsObservation {
 pub struct DiagnosticObservation {
     pub key: String,
     pub name: String,
-    pub account_provider_kind: Option<String>,
+    pub account_email: Option<String>,
+    pub providers: Vec<String>,
+    pub platform_icon: Option<String>,
     pub account_authentication_kind: Option<String>,
     pub account_plan_type: Option<String>,
+    pub account_plan_type_display: Option<String>,
     pub request_count: u64,
     pub success_count: u64,
     pub failure_count: u64,

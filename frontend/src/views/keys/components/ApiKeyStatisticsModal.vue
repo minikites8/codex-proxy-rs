@@ -6,16 +6,16 @@ import { color as chartColor } from 'echarts/core'
 import { computed, shallowRef, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getKeyStatistics } from '@/api'
-import BaseChart from '@/components/charts/BaseChart.vue'
-import { chartTooltipStyle } from '@/components/charts/tooltip'
+import BaseChart from '@/components/base-chart/index.vue'
+import { chartTooltipStyle } from '@/components/base-chart/tooltip'
+import KeyUsageBudget from '@/components/KeyUsageBudget.vue'
 import { useChartPalette } from '@/composables/useChartPalette'
 import { useRequestState } from '@/composables/useRequestState'
 import { formatCompactNumber, formatInteger, formatUsd } from '@/utils/format'
-import KeyUsageBudget from '@/views/key-usage/components/KeyUsageBudget.vue'
 import ApiKeyModelUsageTable from './ApiKeyModelUsageTable.vue'
 
 const props = defineProps<{ apiKey: ApiKey }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ closed: [] }>()
 const { t } = useI18n({ useScope: 'global' })
 const open = shallowRef(true)
 const trend = useTemplateRef<HTMLElement>('trend')
@@ -188,7 +188,7 @@ watch([
 </script>
 
 <template>
-  <ZDialog v-model="open" :title="t('keys.statistics.heading', { name: apiKey.name })" width="70rem" @closed="emit('close')">
+  <ZDialog v-model="open" :title="t('keys.statistics.heading', { name: apiKey.name })" width="70rem" @closed="emit('closed')">
     <div class="grid min-w-0 gap-3">
       <div class="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <ZSegmented v-model="metric" size="small" :options="metrics" :aria-label="t('keys.statistics.metric')" />

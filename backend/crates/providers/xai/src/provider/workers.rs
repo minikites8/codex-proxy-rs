@@ -14,7 +14,7 @@ pub(super) const EXHAUSTED_QUOTA_FALLBACK_RECHECK_INTERVAL: Duration = Duration:
 pub(super) const EXHAUSTED_QUOTA_REFRESH_RETRY_INTERVAL: Duration = QUOTA_CATALOG_INTERVAL;
 pub(super) const CLI_RELEASE_WORKER_OWNER: &str = "xai-cli-release";
 
-pub(crate) fn worker_contributions(
+pub(crate) fn contributions(
     refresh: Arc<GrokCredentialRefreshService>,
     quota: Arc<GrokCredentialQuotaService>,
     catalog: Arc<GrokCredentialCatalogService>,
@@ -150,7 +150,7 @@ impl ScheduledTask for XaiQuotaCatalogTask {
         Box::pin(async move {
             let accounts = self
                 .accounts
-                .list_for_provider(&self.provider_kind)
+                .list_for_provider(&self.provider_kind, true)
                 .await
                 .map_err(|source| WorkerTaskError::safe("账号列表读取失败").with_source(source))?;
             let mut failures = QuotaCatalogFailure::default();
@@ -243,7 +243,7 @@ impl XaiQuotaCatalogTask {
 }
 
 pub(super) fn eligible_quota_worker_account(account: &ProviderAccount, now: SystemTime) -> bool {
-    account.enabled()
+    account.authentication_kind() == crate::credential::XAI_AUTHENTICATION_KIND_OAUTH
         && account
             .access_token_expires_at()
             .is_some_and(|expires_at| expires_at > now)

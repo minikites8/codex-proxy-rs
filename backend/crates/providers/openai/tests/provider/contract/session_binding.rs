@@ -131,7 +131,7 @@ async fn cyber_policy_session_exclusion_has_actionable_non_retryable_error() {
     assert_eq!(visible.code(), Some("cyber_policy"));
     assert_eq!(
         visible.message(),
-        "No account is available for this session after an upstream cyber policy rejection."
+        "The gateway found no eligible account for this session after an upstream cyber policy rejection."
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     // 可见但不属于固定账号范围的候选不能掩盖会话限制
@@ -855,7 +855,7 @@ async fn child_queue_timeout_does_not_rebind_or_allow_provider_fallback() {
     assert_eq!(error.kind(), ProviderErrorKind::ConcurrencyQueueTimeout);
     assert_eq!(
         gateway_core::error::GatewayError::from_provider(&error).client_message(),
-        "Request queue wait timed out."
+        "The request timed out in the gateway queue."
     );
     assert!(error.retry_is_prohibited());
     assert_eq!(affinity.binding_count(), 1);
@@ -1000,7 +1000,7 @@ async fn scheduler_distinguishes_session_bindings_from_cache_preferences_and_kee
             RequestAttemptContext::new(id, key).with_request_policy(Some(policy)),
             NonZeroU32::new(1).unwrap(),
             SystemTime::now() + Duration::from_secs(5),
-            account_policy().with_openai_account_affinity(mode),
+            account_policy().with_account_affinity(mode),
             AccountAttemptContext::new(BTreeSet::new(), None, None)
                 .with_account_scope(contract_account_scope()),
             None,
@@ -1288,8 +1288,8 @@ fn preferred_context_with_ttl(
         request_id,
         scope,
         account_policy()
-            .with_openai_account_affinity(gateway_core::account::AccountAffinity::Preferred)
-            .with_openai_session_affinity_ttl(ttl),
+            .with_account_affinity(gateway_core::account::AccountAffinity::Preferred)
+            .with_session_affinity_ttl(ttl),
     )
 }
 
@@ -1338,7 +1338,7 @@ async fn relaxed_and_preferred_session_requests_apply_distinct_scheduling_polici
             leases.clone(),
         );
         let policy = account_policy()
-            .with_openai_account_affinity(mode)
+            .with_account_affinity(mode)
             .with_smart_scheduling(SmartSchedulingConfig::new([1.0; 6]).unwrap())
             .with_queue(ConcurrencyQueuePolicy {
                 max_waiting,
@@ -1740,6 +1740,7 @@ async fn preferred_final_thread_rewrite_within_the_session_preserves_the_primary
         a.id().clone(),
         gateway_core::account::AccountRuntimeSignals {
             in_flight: 100,
+            recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
             quota_reset_windows: None,
@@ -1782,8 +1783,7 @@ async fn preferred_final_thread_rewrite_within_the_session_preserves_the_primary
         ),
         NonZeroU32::MIN,
         SystemTime::now() + Duration::from_secs(5),
-        account_policy()
-            .with_openai_account_affinity(gateway_core::account::AccountAffinity::Preferred),
+        account_policy().with_account_affinity(gateway_core::account::AccountAffinity::Preferred),
         AccountAttemptContext::new(BTreeSet::new(), None, None)
             .with_account_scope(contract_account_scope()),
         None,
@@ -1944,7 +1944,7 @@ async fn preferred_primary_migration_distinguishes_temporary_and_persistent_unav
         );
         let policy =
             AccountSelectionPolicy::new(RotationStrategy::Smart, NonZeroU32::new(2).unwrap())
-                .with_openai_account_affinity(AccountAffinity::Preferred)
+                .with_account_affinity(AccountAffinity::Preferred)
                 .with_queue(ConcurrencyQueuePolicy {
                     max_waiting: 10,
                     timeout: Duration::from_secs(30),
@@ -1970,6 +1970,7 @@ async fn preferred_primary_migration_distinguishes_temporary_and_persistent_unav
                     primary.clone(),
                     AccountRuntimeSignals {
                         in_flight: 2,
+                        recent_requests: 0,
                         last_started_at: None,
                         quota_reset_at: None,
                         quota_reset_windows: None,
@@ -2096,6 +2097,7 @@ async fn preferred_spillover_stays_stable_and_concurrent_migration_claims_one_pr
         primary.clone(),
         AccountRuntimeSignals {
             in_flight: 100,
+            recent_requests: 0,
             last_started_at: None,
             quota_reset_at: None,
             quota_reset_windows: None,
@@ -2198,7 +2200,7 @@ async fn preferred_native_continuation_keeps_its_actual_owner_without_rebinding_
             NonZeroU32::MIN,
             SystemTime::now() + Duration::from_secs(5),
             account_policy()
-                .with_openai_account_affinity(gateway_core::account::AccountAffinity::Preferred),
+                .with_account_affinity(gateway_core::account::AccountAffinity::Preferred),
             AccountAttemptContext::new(BTreeSet::new(), None, Some(owner))
                 .with_account_scope(contract_account_scope()),
             Some(ContinuationBinding::Pinned(pin)),

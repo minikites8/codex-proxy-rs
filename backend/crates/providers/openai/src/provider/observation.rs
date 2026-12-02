@@ -1,6 +1,7 @@
 //! OpenAI 请求、响应与 transport 观测事实归一化
 
 use super::*;
+use crate::transport::CodexRateLimitObservation;
 
 pub(super) fn endpoint_requested_model(
     payload: &gateway_core::operation::RawJsonPayload,
@@ -39,21 +40,34 @@ pub(super) struct OpenAiResponseObservationState {
 }
 
 pub(super) struct OpenAiPassiveQuotaObservation {
-    rate_limits: Vec<ParsedRateLimits>,
+    rate_limits: Vec<CodexRateLimitObservation>,
 }
 
 impl OpenAiPassiveQuotaObservation {
-    pub(super) fn new(headers: Vec<(String, String)>) -> Self {
+    pub(super) fn new(
+        headers: Vec<(String, String)>,
+        observed_at: Option<std::time::SystemTime>,
+    ) -> Self {
         Self {
-            rate_limits: parse_rate_limit_headers(&headers).into_iter().collect(),
+            rate_limits: observed_at
+                .and_then(|observed_at| {
+                    parse_rate_limit_headers(&headers).map(|rate_limits| {
+                        CodexRateLimitObservation {
+                            rate_limits,
+                            observed_at,
+                        }
+                    })
+                })
+                .into_iter()
+                .collect(),
         }
     }
 
-    pub(super) fn observe(&mut self, updates: &[ParsedRateLimits]) {
+    pub(super) fn observe(&mut self, updates: &[CodexRateLimitObservation]) {
         self.rate_limits.extend_from_slice(updates);
     }
 
-    pub(super) fn rate_limits(&self) -> &[ParsedRateLimits] {
+    pub(super) fn rate_limits(&self) -> &[CodexRateLimitObservation] {
         &self.rate_limits
     }
 }
@@ -493,17 +507,19 @@ pub(super) fn insert_first_timing(target: &mut Option<u64>, started_at: Instant)
 
 pub(super) async fn take_rate_limit_updates(
     updates: Option<&CodexRateLimitUpdates>,
-) -> Vec<ParsedRateLimits> {
+) -> Vec<CodexRateLimitObservation> {
     let Some(updates) = updates else {
         return Vec::new();
     };
     std::mem::take(&mut *updates.lock().await)
 }
 
-pub(super) fn rate_limit_update_headers(updates: &[ParsedRateLimits]) -> Vec<(String, String)> {
+pub(super) fn rate_limit_update_headers(
+    updates: &[CodexRateLimitObservation],
+) -> Vec<(String, String)> {
     updates
         .iter()
-        .flat_map(rate_limits_to_header_pairs)
+        .flat_map(|observation| rate_limits_to_header_pairs(&observation.rate_limits))
         .collect()
 }
 
@@ -532,7 +548,7 @@ pub(super) fn terminal_response_is_incomplete(events: &[ProviderEvent]) -> bool 
 pub(super) async fn synchronize_passive_quota(
     quota: &CodexCredentialQuotaService,
     account: &ProviderAccount,
-    rate_limits: &[ParsedRateLimits],
+    rate_limits: &[CodexRateLimitObservation],
     request_used_quota: bool,
 ) {
     if rate_limits.is_empty() {
@@ -554,9 +570,13 @@ pub(super) async fn synchronize_passive_quota_headers(
     quota: &CodexCredentialQuotaService,
     account: &ProviderAccount,
     headers: &[(String, String)],
+    observed_at: Option<std::time::SystemTime>,
     image_endpoint: bool,
     request_used_quota: bool,
 ) {
+    let Some(observed_at) = observed_at else {
+        return;
+    };
     let parsed = if image_endpoint {
         gateway_protocol::openai::events::parse_image_rate_limit_headers(headers)
     } else {
@@ -566,7 +586,10 @@ pub(super) async fn synchronize_passive_quota_headers(
         synchronize_passive_quota(
             quota,
             account,
-            std::slice::from_ref(&rate_limits),
+            &[CodexRateLimitObservation {
+                rate_limits,
+                observed_at,
+            }],
             request_used_quota,
         )
         .await;
@@ -592,6 +615,11 @@ pub(super) fn compile_model_capabilities(model: &CodexCatalogModel) -> ProviderM
         BTreeSet::from([OperationKind::Generate, OperationKind::CountTokens]),
         None,
     )
+    .with_native_generation_protocols([
+        gateway_protocol::openai::OPENAI_PROTOCOL,
+        gateway_protocol::anthropic::ANTHROPIC_PROTOCOL,
+    ])
+    .with_translated_generation_protocols([gateway_protocol::chat_completions::CHAT_PROTOCOL])
     .with_upstream_feature_validation();
     ProviderModelCapabilities::new(model.request_model().clone(), capabilities)
         .with_presentation(codex_model_presentation(model))
@@ -647,11 +675,13 @@ pub(super) fn selected_transport(
     request: &CodexResponsesRequest,
     guardian_role: Option<CodexGuardianRole>,
 ) -> CodexProviderTransport {
-    // 专用 sampler 的 HTTP 请求可能没有传输标记。显式 WS 和物理入站连接仍沿用原合同
-    let dedicated_http = guardian_role.is_some_and(CodexGuardianRole::uses_sampler_transport)
-        && !request.use_websocket
+    // Codex 后台压缩和专用 sampler 使用独立 HTTP 请求，可能没有显式传输标记
+    // 保留客户端的 HTTP 选择，显式 WS 和物理入站连接仍沿用原合同
+    let dedicated_http = !request.use_websocket
         && !request.websocket_frame
-        && request.downstream_websocket_connection_id.is_none();
+        && request.downstream_websocket_connection_id.is_none()
+        && (guardian_role.is_some_and(CodexGuardianRole::uses_sampler_transport)
+            || request.semantics(None).compact);
     if request.force_http_sse || dedicated_http {
         CodexProviderTransport::HttpOnly
     } else {
@@ -848,7 +878,7 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
         )
         .with_retry_prohibited()
         .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            "No account is available for this session after an upstream cyber policy rejection.",
+            "The gateway found no eligible account for this session after an upstream cyber policy rejection.",
             Some("cyber_policy".to_owned()),
             Some("invalid_request_error".to_owned()),
         )),
@@ -857,14 +887,10 @@ fn selection_failure(error: &CredentialSelectionError) -> ProviderError {
             UpstreamSendState::NotSent,
         ),
         CredentialSelectionError::QuotaExhausted => provider_error(
-            ProviderErrorKind::QuotaExhausted,
+            ProviderErrorKind::AccountPoolQuotaExhausted,
             UpstreamSendState::NotSent,
         )
-        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-            "All eligible accounts have exhausted their quota.",
-            Some("usage_limit_reached".to_owned()),
-            Some("usage_limit_reached".to_owned()),
-        )),
+        .with_diagnostic(ProviderDiagnostic::new("网关可选账号的额度均已用完")),
         CredentialSelectionError::AccountSnapshotChanged => provider_error(
             ProviderErrorKind::ProviderInfrastructureUnavailable,
             UpstreamSendState::NotSent,

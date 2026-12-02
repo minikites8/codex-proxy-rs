@@ -1,23 +1,23 @@
 import type { AccountAuthorizationView } from '../../composables/useAccountAuthorization'
 import type { AccountCreateForm } from '../../utils/accountCreate'
 import { t } from '@/i18n'
-import { formatProviderLabel } from '@/utils/providers'
-import { accountCreateProvider, accountImportModes } from '../../utils/accountCreate'
+import { importModeOptions, oauthCallback } from '@/providers/accounts'
+import { formatProviderLabel } from '@/providers/catalog'
+import { accountCreateProvider } from '../../utils/accountCreate'
 
 export function resolveAccountCreatePresentation(input: {
   form: AccountCreateForm
-  provider: string | undefined
   authorization: AccountAuthorizationView
   callback: string
   busy: boolean
   reauthorizing: boolean
 }) {
-  const { form, provider, authorization } = input
+  const { form, authorization } = input
   const id = accountCreateProvider(form)
   const label = formatProviderLabel(id)
   const isBatch = form.source?.kind === 'bundle'
   const configuring = !input.reauthorizing && form.step === 'settings'
-  const modes = accountImportModes(provider)
+  const modes = importModeOptions(id)
   const available = isBatch || (form.mode === 'oauth' && Boolean(authorization.flow)) || modes.some(mode => mode.value === form.mode)
   let description = t('accounts.onboarding.jsonDescription')
   if (isBatch)
@@ -25,7 +25,7 @@ export function resolveAccountCreatePresentation(input: {
   else if (form.mode === 'oauth')
     description = t('accounts.onboarding.oauthDescription', { label })
   else if (form.mode === 'api_key')
-    description = t('accounts.onboarding.apiKeyDescription')
+    description = t('accounts.onboarding.apiKeyDescription', { label })
   else if (form.mode === 'access_token')
     description = t('accounts.onboarding.pasteAccessTokenLineByLineIf')
   else if (form.mode === 'refresh_token')
@@ -61,19 +61,7 @@ export function resolveAccountCreatePresentation(input: {
       type: configuring ? 'default' as const : 'info' as const,
       width: configuring ? '42rem' : '36rem',
     },
-    oauth: {
-      callbackLabel: id === 'xai'
-        ? t('accounts.onboarding.callbackLabel')
-        : t('accounts.onboarding.callbackAddress'),
-      callbackPlaceholder: id === 'bps'
-        ? 'https://bps.openai.com/basispoints/extension/360590d7-f8f9-4d88-bf75-0edfe0a4b9f3/auth/callback?code=...&state=...'
-        : id === 'openai'
-          ? 'http://localhost:1455/auth/callback?code=...&state=...'
-          : t('accounts.onboarding.callbackPlaceholder'),
-      description: id === 'bps'
-        ? t('accounts.onboarding.bpsCallbackHelp')
-        : t('accounts.onboarding.callbackHelp'),
-    },
+    oauth: oauthCallback(id),
     importInput: form.mode === 'access_token'
       ? {
           label: 'Access Token',

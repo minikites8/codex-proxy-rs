@@ -125,7 +125,7 @@ async fn usage_error_origins_agree_for_saved_errors_without_failure_status() {
         "update model_requests
          set client_status_code = 200, upstream_status_code = 200, error_kind = 'unavailable',
              request_observation_json = jsonb_set(request_observation_json, '{error}',
-               '{\"message\":\"Upstream error summary\"}'::jsonb)
+               '{\"message\":\"Upstream error summary\",\"retryAfterMs\":30000}'::jsonb)
          where id = 'req_observe_failed'",
     )
     .execute(&database.pool)
@@ -191,6 +191,13 @@ async fn usage_error_origins_agree_for_saved_errors_without_failure_status() {
             assert_eq!(detail.request.provider_error_code, None);
             assert_eq!(list.client_status_code, Some(200));
             assert_eq!(list.upstream_status_code, Some(200));
+            let expected_message = error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty());
+            assert_eq!(list.upstream_error_message.as_deref(), expected_message);
+            assert_eq!(list.retry_after_ms, Some(30_000));
+            assert_eq!(list.retry_after_ms, detail.request.retry_after_ms);
             assert_eq!(list.error_origin(), origin, "list: {body}");
             assert_eq!(detail.request.error_origin(), origin, "detail: {body}");
         }
@@ -222,6 +229,11 @@ async fn usage_error_origins_preserve_saved_failure_and_connection_boundaries() 
     for (kind, reason, continuation, status, origin) in [
         ("internal_error", None, None, None, Proxy),
         ("internal_error", None, None, Some(503_i32), Upstream),
+        ("account_pool_quota_exhausted", None, None, None, Proxy),
+        ("key_rate_limited", None, None, None, Proxy),
+        ("key_concurrency_limited", None, None, None, Proxy),
+        ("quota_exhausted", None, None, Some(429), Upstream),
+        ("rate_limited", None, None, None, Unknown),
         ("message_too_big", None, None, None, Upstream),
         (
             "continuation_recovery_required",
@@ -432,6 +444,12 @@ async fn usage_error_facts_preserve_recovery_and_validate_saved_close_frames() {
             .await
             .expect("detail with saved error facts");
         assert_eq!(detail.request.websocket_close_code, close_code);
+        let close_reason = detail
+            .request
+            .upstream_error
+            .as_ref()
+            .and_then(|error| error.close_reason.as_deref());
+        assert_eq!(record.upstream_error_message.as_deref(), close_reason);
         assert!(detail.request.recovered);
         assert_eq!(
             detail.request.continuation_unavailable_reason,
@@ -2381,7 +2399,11 @@ async fn admin_observability_adapter_preserves_utc_queries_metrics_costs_and_det
         .expect("admin diagnostics")
         .items;
     assert_eq!(diagnostics[0].key, "acct_observe");
-    assert_eq!(diagnostics[0].name, "account@example.invalid");
+    assert_eq!(diagnostics[0].name, "primary");
+    assert_eq!(
+        diagnostics[0].account_email.as_deref(),
+        Some("account@example.invalid")
+    );
     assert_eq!(diagnostics[0].cost_coverage.provider_reported_count, 1);
     assert_eq!(diagnostics[0].costs[0].amount.as_str(), "1.25");
 
@@ -2909,7 +2931,11 @@ async fn observability_queries_preserve_request_account_cost_and_diagnostic_fact
         .expect("usage diagnostics")
         .items;
     assert_eq!(diagnostics[0].key, "acct_observe");
-    assert_eq!(diagnostics[0].name, "account@example.invalid");
+    assert_eq!(diagnostics[0].name, "primary");
+    assert_eq!(
+        diagnostics[0].account_email.as_deref(),
+        Some("account@example.invalid")
+    );
     assert_eq!(diagnostics[0].request_count, 3);
     assert_eq!(diagnostics[0].success_count, 2);
     assert_eq!(diagnostics[0].failure_count, 1);

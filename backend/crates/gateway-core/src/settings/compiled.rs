@@ -13,6 +13,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledSettings {
     pub(crate) values: SettingsValues,
+    pub(crate) prompt_rewrite: std::sync::Arc<super::prompt_rewrite::CompiledPromptRewrite>,
     pub(crate) account_error_protection:
         std::sync::Arc<crate::account::CompiledAccountErrorProtection>,
     pub(crate) privacy: Option<std::sync::Arc<dyn super::privacy::CompiledPrivacyPolicy>>,
@@ -40,6 +41,18 @@ impl CompiledSettings {
             .account_error_protection
             .validate()
             .map_err(|_| InvalidSettings)?;
+        let prompt_rewrite = previous
+            .filter(|prior| prior.values.prompt_rewrite_rules == settings.prompt_rewrite_rules)
+            .map_or_else(
+                || {
+                    super::prompt_rewrite::CompiledPromptRewrite::new(std::sync::Arc::clone(
+                        &settings.prompt_rewrite_rules,
+                    ))
+                    .map(std::sync::Arc::new)
+                    .map_err(|_| InvalidSettings)
+                },
+                |prior| Ok(prior.prompt_rewrite.clone()),
+            )?;
         let account_error_protection = previous
             .filter(|previous| {
                 previous.values.account_error_protection == settings.account_error_protection
@@ -77,7 +90,7 @@ impl CompiledSettings {
             settings.key_queue_timeout_seconds,
             settings.account_queue_timeout_seconds,
             settings.max_account_rotations,
-            settings.openai_session_affinity_ttl_hours,
+            settings.session_affinity_ttl_hours,
         )
         .map_err(|_| InvalidSettings)?;
         let responses_max_decompressed_body_bytes =
@@ -95,10 +108,10 @@ impl CompiledSettings {
             AccountConcurrency::new(settings.max_concurrent_per_account),
         )
         .with_openai_guardian_reserved_concurrency(settings.openai_guardian_reserved_concurrency)
-        .with_openai_account_affinity(settings.openai_account_affinity)
+        .with_account_affinity(settings.account_affinity)
         .with_max_account_rotations(settings.max_account_rotations)
-        .with_openai_session_affinity_ttl(Duration::from_secs(
-            u64::from(settings.openai_session_affinity_ttl_hours) * 3600,
+        .with_session_affinity_ttl(Duration::from_secs(
+            u64::from(settings.session_affinity_ttl_hours) * 3600,
         ))
         .with_smart_scheduling(settings.smart_scheduling)
         .with_quota_reset_window_weights(settings.quota_reset_window_weights)
@@ -112,7 +125,11 @@ impl CompiledSettings {
             timeout: Duration::from_secs(u64::from(settings.key_queue_timeout_seconds)),
         };
         settings
-            .openai_request_country
+            .openai_request_settings
+            .validate()
+            .map_err(|_| InvalidSettings)?;
+        settings
+            .openai_websocket_pool
             .validate()
             .map_err(|_| InvalidSettings)?;
         let request_location = settings
@@ -126,6 +143,7 @@ impl CompiledSettings {
             }
         }
         Ok(Self {
+            prompt_rewrite,
             account_error_protection,
             account_selection_policy,
             client_queue_policy,

@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import type { EChartsOption } from 'echarts'
 
-import type { UsageRecordDetail } from '@/api'
+import type { UsageAttempt, UsageRecordDetail } from '@/api'
 import { defineTableColumns, ZButton, ZDialog, ZTable } from '@codex-proxy/ui'
 
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import BaseChart from '@/components/charts/BaseChart.vue'
-import { chartTooltipStyle } from '@/components/charts/tooltip'
-import { usageDisplayOutcome } from '@/components/usage/shared/errors'
+import BaseChart from '@/components/base-chart/index.vue'
+import { chartTooltipStyle } from '@/components/base-chart/tooltip'
+import { usageDisplayOutcome } from '@/components/usage-records-table/errors'
 import {
   usageAccountText,
   usageBillingText,
@@ -18,7 +18,8 @@ import {
   usageReasoningEffort,
   usageTransportType,
   usageUserAgent,
-} from '@/components/usage/shared/presenter'
+} from '@/components/usage-records-table/presenter'
+import UsageAccountCell from '@/components/usage-records-table/UsageAccountCell.vue'
 import { useChartPalette } from '@/composables/useChartPalette'
 
 import { formatDuration, formatInteger } from '@/utils/format'
@@ -35,7 +36,7 @@ const props = defineProps<{
   error?: string
 }>()
 
-const emit = defineEmits<{ retry: [] }>()
+const emit = defineEmits<{ retry: [], close: [] }>()
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -74,6 +75,7 @@ const requestItems = computed(() => [
     label: t('accounts.account'),
     value: accountDisplay.value,
     mono: true,
+    wrap: true,
     fullWidth: true,
   },
   {
@@ -240,8 +242,7 @@ interface AttemptRow {
   model: string | null
   transport: string
   statusCode: number | null
-  accountLabel: string
-  accountId: string | null
+  account: UsageAttempt
   latencyMs: number | null
 }
 
@@ -282,7 +283,7 @@ const attemptColumns = computed(() => (defineTableColumns<AttemptRow>([
     size: 'sm',
   },
   {
-    key: 'accountLabel',
+    key: 'account',
     label: t('accounts.account'),
     kind: 'mono',
     size: '2xl',
@@ -304,8 +305,7 @@ const attemptRows = computed<AttemptRow[]>(() =>
     model: attempt.model,
     transport: attempt.transport,
     statusCode: attempt.statusCode,
-    accountLabel: attempt.accountEmail || attempt.accountName || attempt.accountId || '—',
-    accountId: attempt.accountId,
+    account: attempt,
     latencyMs: attempt.latencyMs,
   })),
 )
@@ -562,10 +562,12 @@ const tokenDonutOption = computed<EChartsOption>(() => {
 <template>
   <ZDialog
     v-model="open"
+    destroy-on-close
     :title="t('usage.request.usageRecordDetails')"
     :description="t('usage.request.description')"
     type="info"
     width="64rem"
+    @close="emit('close')"
   >
     <UsageDetailState v-if="loading || error" :loading="!!loading" :error="error" @retry="emit('retry')" />
     <div v-else-if="record" class="grid min-w-0 gap-3">
@@ -646,7 +648,6 @@ const tokenDonutOption = computed<EChartsOption>(() => {
                 </dt>
                 <dd
                   class="font-mono tabular-nums" :class="[fieldValueBaseClass]"
-                  :title="displayValue(item.display)"
                 >
                   {{ displayValue(item.display) }}
                 </dd>
@@ -684,13 +685,8 @@ const tokenDonutOption = computed<EChartsOption>(() => {
               :status-code="typeof row.statusCode === 'number' ? row.statusCode : null"
             />
           </template>
-          <template #accountLabel="{ row }">
-            <span
-              class="block max-w-full truncate font-mono text-z-sm font-bold text-z-text"
-              :title="row.accountId || ''"
-            >
-              {{ row.accountLabel }}
-            </span>
+          <template #account="{ row }">
+            <UsageAccountCell :record="row.account" />
           </template>
           <template #latencyMs="{ row }">
             <span class="font-mono font-bold tabular-nums text-z-text">

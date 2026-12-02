@@ -1,5 +1,10 @@
 {
   "accounts": {
+    "platformIcon": {
+      "label": "帳號圖示",
+      "default": "預設圖示",
+      "clear": "恢復預設"
+    },
     "quotaSettings": {
       "badge": "額度暫停",
       "title": "額度桶設定",
@@ -19,8 +24,10 @@
     },
     "quota": {
       "general": "通用額度",
-      "usageInThisWindow": "窗口消耗：{localUsageDisplay}",
-      "quotaUsed": "額度已使用：{rate}",
+      "groups": {
+        "geminiModels": "Gemini 模型",
+        "claudeGptModels": "Claude 和 GPT 模型"
+      },
       "resets": "重置時間: {resetAtDisplay}",
       "unobserved": "額度待觀測",
       "dailyRequests": "日請求",
@@ -34,7 +41,6 @@
       "autoUsePointsHelp": "訂閱額度耗盡後，使用可用點數繼續請求",
       "quotaPoints": "額度點數",
       "point": "點",
-      "requestsInThisWindow": "窗口請求：{requestDisplay} 次",
       "requestCount": "{requestDisplay} 次",
       "statisticalRange": "統計範圍",
       "rolling": "滾動 {duration}",
@@ -49,17 +55,14 @@
       "forecastWeeklyMonthlyQuota": "預測周/月額度",
       "queryUnsupported": "暫不支持查詢上游額度",
       "quotaDetails": "額度詳情",
+      "quotaManagement": "額度管理",
       "viewDetails": "查看{detailTitle}詳情",
       "details": "{detailTitle}詳情",
       "statisticalMethod": "統計方式",
       "rollingWindow": "滾動窗口",
       "windowConsumption": "窗口消耗",
       "resetTime": "重置時間",
-      "localTokens": "本地累計總 Token",
-      "totalTokensFor": "{windowLabelDisplay}總 Token",
-      "usageRateHelp": "最近使用額度的當前已用比例",
       "usageRate": "使用率",
-      "moreGroups": "另有 {count} 個額度組，可展開賬號查看",
       "windows": {
         "fiveHour": "5小時額度",
         "daily": "日額度",
@@ -108,6 +111,9 @@
         "proxyUnreachable": "無法連線至帳號代理，請在「代理管理」中測試該代理",
         "proxyTunnelFailed": "無法透過帳號代理建立通道，請檢查代理設定",
         "checkProxy": "請求未能送往上游，可在「代理管理」中測試帳號代理",
+        "googleCredentials": "Google 未接受此帳號的登入憑證（401）",
+        "googleAccessDenied": "Google 拒絕此帳號存取 Antigravity（403）",
+        "googleVerification": "請登入 Google 完成帳號驗證後再測試（403）",
         "upstreamUnavailable": "上游服務暫不可用",
         "timeout": "上游請求超時",
         "canceled": "測試請求已取消",
@@ -139,14 +145,11 @@
     },
     "credentials": {
       "accountName": "賬號名稱",
-      "baseUrlHelp": "填寫 API 前綴，接口路徑會自動追加",
       "apiPrefix": "API 前綴",
       "apiKeyPlaceholder": "留空保留當前密鑰",
       "enterUpstreamKey": "輸入上游密鑰",
       "protocolLabel": "上游協議",
       "transportLabel": "傳輸方式",
-      "webSocketHelp": "WS 需要上游支持 Responses WebSocket",
-      "messagesTransportHelp": "Messages 上游使用 HTTP/SSE",
       "validation": {
         "urlLength": "上游 API 地址不能超過 2048 個字符",
         "urlFormat": "請輸入不含認證、查詢參數或片段的 HTTP 或 HTTPS 地址",
@@ -245,9 +248,9 @@
       "cleanupRemove": "移除",
       "cleanupSelected": "移除 {count} 項"
     },
-    "notes": {
-      "viewAccountNotes": "查看賬號備註",
-      "title": "賬號備註"
+    "identity": {
+      "notes": "賬號備註",
+      "email": "賬號信箱"
     },
     "overview": {
       "totalAccounts": "總賬號",
@@ -299,7 +302,7 @@
       "downloadModelCatalog": "下載模型目錄",
       "restoreState": "重置狀態",
       "staleSelection": "所選賬號數據已失效，請重新選擇",
-      "exportUnsupported": "所選賬號包含不支持導出的平臺",
+      "exportUnsupported": "所選帳號中有帳號不支援匯出憑據",
       "deleted": "賬號已刪除",
       "deletedAccountDeletedAccounts": "已刪除 {count} 個賬號",
       "partialDeletion": "已刪除 {count} 個賬號，其餘未刪除：{value}",
@@ -331,14 +334,13 @@
       "tokensStructure": "Token 用量",
       "cacheRead": "緩存讀取",
       "reasoning": "推理",
-      "cacheWrites": "緩存寫入",
       "modelUsageRanking": "模型用量",
       "totalTokens": "總 Token",
-      "totalCharge": "總計費",
       "totalCharges": "總計費：",
       "noModelUsageYet": "暫無模型用量",
       "windows": {
         "daily": "日用量",
+        "recentWeek": "近一週",
         "general": "累計用量",
         "weekly": "周用量",
         "monthly": "月用量",
@@ -358,7 +360,7 @@
       "batchImport": "批量導入",
       "selectAccountPlatform": "選擇賬號平臺",
       "accountPlatform": "賬號平臺",
-      "maximumWordsOptional": "最多 500 字，可不填",
+      "notesPlaceholder": "最多 500 字",
       "namePlaceholder": "留空保留原名稱，僅單賬號導入生效",
       "copyAccount": "複製賬號",
       "accountCopied": "賬號已複製",
@@ -369,7 +371,7 @@
       "jsonDescription": "粘貼或上傳賬號 JSON，匹配已有賬號時更新憑據",
       "packageDescription": "粘貼或上傳 CPR 賬號包，一次導入多個平臺賬號",
       "oauthDescription": "通過瀏覽器授權導入 {label} 賬號",
-      "apiKeyDescription": "接入 Responses 或 Messages 協議上游",
+      "apiKeyDescription": "使用 API 金鑰接入 {label} 上游",
       "pasteAccessTokenLineByLineIf": "逐行粘貼 Access Token，未包含 Refresh Token 時無法自動續期",
       "refreshTokenDescription": "逐行粘貼 Refresh Token，導入時將自動換取 Access Token",
       "accountSettings": "賬號設置",
@@ -379,6 +381,8 @@
       "callbackLabel": "回調地址或授權碼",
       "callbackAddress": "回調地址",
       "callbackPlaceholder": "回調地址、?code=...&state=... 或授權碼",
+      "fullCallbackHelp": "完成瀏覽器授權後，將網址列中的完整回調網址貼到這裡",
+      "fullCallbackPlaceholder": "貼上含有 code 和 state 的完整回調網址",
       "bpsCallbackHelp": "開啟 Excel 授權連結，完成後貼上包含 code 和 state 的完整回調位址",
       "callbackHelp": "打開授權鏈接，完成瀏覽器授權後粘貼回調地址或授權碼",
       "pasteOneAccessTokenPerLine": "每行粘貼一個 Access Token",
@@ -466,9 +470,7 @@
         "tokenActivityStatisticsMethod": "Token 活動統計方式",
         "noTokenActivityYet": "暫無 Token 活動",
         "noDailyActivity": "本次未獲取到每日 Token 活動",
-        "tokenActivityHeatmap": "Token 活動熱力圖，{rangeLabel}",
-        "weekOfTokens": "{dateDisplay}所在周：{value} Tokens",
-        "throughTokens": "截至{dateDisplay}：{value} Tokens"
+        "tokenActivityHeatmap": "Token 活動熱力圖，{rangeLabel}"
       },
       "metrics": {
         "cumulativeNumberOfTokens": "累計 Token 數",
@@ -557,7 +559,6 @@
       "weeklyThreshold": "剩餘週額度 ≤ {percent}%",
       "minutesInAdvance": "提前 {leadMinutes} 分鐘",
       "nextUse": "臨期用卡時間 {nextConsumeAtDisplay}",
-      "limitReset": "額度重置",
       "confirmLastReset": "確認上次重置",
       "confirmResetAmount": "確認重置額度",
       "pendingAction": "查看主動重置卡，有一項操作待確認",
@@ -667,7 +668,6 @@
       "startsOnNextUse": "下次使用時開啟",
       "link": "CPR 互聯",
       "observedAt": "{time}更新",
-      "stale": "資料已過期",
       "unauthorized": "上游未授權",
       "sharingDisabled": "上游已關閉互聯共享",
       "unsupported": "上游暫不支援互聯",

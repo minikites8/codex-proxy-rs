@@ -12,12 +12,14 @@ name = "main"
 path = "tests/main.rs"
 
 [dependencies]
-jsonschema = { version = "0.61.2", default-features = false }
+jsonschema = { version = "0.63.2", default-features = false }
+sha2 = "0.11.0"
+url = "2.5.8"
 http = "1.5.0"
 httpdate = "1.0.3"
 memchr = "2.8.3"
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.150", features = ["arbitrary_precision", "preserve_order"] }
+serde_json = { version = "1.0.150", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 thiserror = "2.0.18"
 uuid = { version = "1.23.3", features = ["v4"] }
 

@@ -11,3 +11,6 @@ pub use policy::{BpsImagePolicy, BpsRequestPolicy};
 pub use request::{BpsRequest, RequestIdentity};
 pub use stream::BpsResponse;
 pub use tools::ToolReplay;
+
+/// BPS 的 Messages 请求与事件转换
+pub mod messages;

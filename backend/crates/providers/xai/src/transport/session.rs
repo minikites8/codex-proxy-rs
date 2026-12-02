@@ -14,13 +14,16 @@ use gateway_core::account::{
 use gateway_core::engine::policy::RequestPolicyContext;
 use gateway_core::policy::ClientApiKeyId;
 use gateway_core::routing::{FrozenAccountScope, UpstreamModelId};
-use sha2::{Digest as _, Sha256};
 
 use crate::SecretValue;
 
 /// 注入的推理 transport 可识别的不透明假名化 egress/session 键
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub struct GrokSessionBinding(String, Option<gateway_core::account::OutboundProxy>);
+pub struct GrokSessionBinding(
+    String,
+    Option<gateway_core::account::OutboundProxy>,
+    Option<(url::Url, CredentialRevision)>,
+);
 
 impl GrokSessionBinding {
     /// 创建有界的非敏感绑定引用
@@ -37,7 +40,7 @@ impl GrokSessionBinding {
         {
             return Err(GrokSessionDataError::InvalidBinding);
         }
-        Ok(Self(value, None))
+        Ok(Self(value, None, None))
     }
 
     /// 返回假名化的 transport 查找键
@@ -53,6 +56,19 @@ impl GrokSessionBinding {
     ) -> Self {
         self.1 = proxy;
         self
+    }
+
+    pub(crate) fn with_api_base_url(
+        mut self,
+        base_url: url::Url,
+        revision: CredentialRevision,
+    ) -> Self {
+        self.2 = Some((base_url, revision));
+        self
+    }
+
+    pub(crate) fn api_base_url(&self) -> Option<&url::Url> {
+        self.2.as_ref().map(|(base_url, _)| base_url)
     }
 
     pub(crate) fn outbound_proxy(&self) -> Option<&gateway_core::account::OutboundProxy> {
@@ -75,14 +91,18 @@ impl GrokSessionAffinityKey {
         Self(digest)
     }
 
-    /// 为候选账号计算稳定 rendezvous 分值，原始会话值不会离开 Provider
-    pub(crate) fn score(&self, account_id: &ProviderAccountId) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(b"xai-account-affinity-v1\0");
-        hasher.update(self.0);
-        hasher.update(b"\0");
-        hasher.update(account_id.as_str().as_bytes());
-        hasher.finalize().into()
+    pub(crate) fn store_key(
+        &self,
+    ) -> Result<
+        gateway_core::provider_ports::ProviderSessionAffinityKey,
+        gateway_core::provider_ports::ProviderStoreError,
+    > {
+        gateway_core::provider_ports::ProviderSessionAffinityKey::try_new(
+            self.0
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        )
     }
 }
 
@@ -97,13 +117,13 @@ pub trait GrokSessionLeaseGuard: Send + Sync + 'static {}
 
 impl<T> GrokSessionLeaseGuard for T where T: Send + Sync + 'static {}
 
-/// 一个选中的 OAuth 会话及其持有的活跃 lease
+/// 一个选中的上游会话及其持有的活跃 lease
 pub struct SelectedGrokSession {
     account_snapshot: Option<gateway_core::account::AccountHistorySnapshot>,
     account_id: ProviderAccountId,
     credential_revision: CredentialRevision,
     access_token: SecretValue,
-    user_id: SecretValue,
+    user_id: Option<SecretValue>,
     email: Option<SecretValue>,
     binding: GrokSessionBinding,
     allows_account_state_mutation: bool,
@@ -139,13 +159,46 @@ impl SelectedGrokSession {
             account_id,
             credential_revision,
             access_token,
-            user_id,
+            user_id: Some(user_id),
             email,
             binding,
             allows_account_state_mutation: true,
             capacity: None,
             _guard: Box::new(guard),
         })
+    }
+
+    pub(crate) fn api_key(
+        account_id: ProviderAccountId,
+        credential_revision: CredentialRevision,
+        api_key: SecretValue,
+        binding: GrokSessionBinding,
+    ) -> Result<Self, GrokSessionDataError> {
+        if !valid_secret_header(&api_key, 16 * 1024) || binding.api_base_url().is_none() {
+            return Err(GrokSessionDataError::InvalidSecretValue);
+        }
+        Ok(Self {
+            account_snapshot: None,
+            account_id,
+            credential_revision,
+            access_token: api_key,
+            user_id: None,
+            email: None,
+            binding,
+            allows_account_state_mutation: true,
+            capacity: None,
+            _guard: Box::new(()),
+        })
+    }
+
+    pub(crate) fn is_api_key(&self) -> bool {
+        self.binding.api_base_url().is_some()
+    }
+
+    /// 凭据验证与会话认领完成后才转交租约，冲突时选择器仍可显式释放
+    pub(crate) fn with_lease_guard(mut self, guard: impl GrokSessionLeaseGuard) -> Self {
+        self._guard = Box::new(guard);
+        self
     }
 
     /// 标记禁用账号的管理端诊断只读取真实上游结果，不回写账号状态
@@ -190,16 +243,16 @@ impl SelectedGrokSession {
         self.credential_revision
     }
 
-    /// 返回用于显式构造 header 的 OAuth access token
+    /// 返回用于显式构造 Bearer header 的凭据
     #[must_use]
     pub const fn access_token(&self) -> &SecretValue {
         &self.access_token
     }
 
-    /// 返回用于官方代理 header 的已验证 user ID
+    /// 返回 OAuth 官方代理使用的已验证 user ID
     #[must_use]
-    pub const fn user_id(&self) -> &SecretValue {
-        &self.user_id
+    pub const fn user_id(&self) -> Option<&SecretValue> {
+        self.user_id.as_ref()
     }
 
     /// 返回用于官方代理 header 的可选已验证 email

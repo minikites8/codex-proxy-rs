@@ -20,11 +20,11 @@ use crate::model::provider_credentials::{
     ProviderExport, ProviderExportCredentialInput, ProviderModelCatalogDocument, ProviderModels,
     ProviderProfileAvatar, ProviderProfileStatistics, ProviderQuota, ProviderQuotaReadRequest,
     ProviderQuotaRequest, ProviderResetCreditResult, ProviderResetCredits, ProviderSubscription,
-    explicit_plan_type,
+    explicit_plan_type, resolve_observed_plan,
 };
 use crate::model::{
     provider_credentials::{ProviderDocument, ProviderQuotaWindow},
-    quota_forecast_sampling::QuotaForecastObservation,
+    quota_forecast::QuotaForecastObservation,
 };
 
 /// 按原生 Token 口径计算的报价输入，额外费用由调用方处理
@@ -33,6 +33,19 @@ pub struct ProviderUsagePricingInput {
     pub upstream_model_id: String,
     pub service_tier: Option<String>,
     pub usage: gateway_core::metering::Usage,
+}
+
+/// 账号目录中的模型与独立额度观测，缺少观测不能解释为可用
+#[derive(Debug, Clone)]
+pub struct ProviderPeerAccountModels {
+    pub credential_revision: gateway_core::account::CredentialRevision,
+    pub models: BTreeMap<String, Option<ProviderPeerModelQuota>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderPeerModelQuota {
+    pub state: gateway_core::account::QuotaState,
+    pub valid_until: std::time::SystemTime,
 }
 
 /// Provider 管理失败的稳定分类
@@ -139,6 +152,11 @@ struct ProviderAdminDiagnostic {
 /// 运行时资源通知只在事务成功后发生
 #[async_trait]
 pub trait ProviderAdmin: Send + Sync {
+    /// 独立本地统计不借用模型分组额度的重置时间
+    fn account_usage_lookback(&self) -> crate::model::provider_credentials::AccountUsageLookback {
+        Default::default()
+    }
+
     fn compile_privacy_policy(
         &self,
         _policy: &gateway_core::settings::privacy::CodexPrivacyPolicy,
@@ -165,9 +183,19 @@ pub trait ProviderAdmin: Send + Sync {
         })
     }
 
-    /// 只读内置价目；没有本地计价能力的 Provider 返回空目录
+    /// 管理端允许为当前 Provider 覆盖的计费档位
+    fn supported_pricing_bands(&self) -> &'static [&'static str] {
+        &["standard"]
+    }
+
+    /// 只读内置价目，没有本地计价能力时返回空目录
     fn pricing_catalog(&self) -> crate::model::pricing::ProviderPricingCatalog {
         Default::default()
+    }
+
+    /// 外部参考价到本 Provider 上游模型的对应关系，与内置价共用登记
+    fn pricing_source(&self) -> crate::ports::pricing::PricingCatalogSource {
+        crate::ports::pricing::PricingCatalogSource::Direct
     }
 
     fn evaluate_usage_pricing(
@@ -191,6 +219,14 @@ pub trait ProviderAdmin: Send + Sync {
         _model: &str,
     ) -> Option<bool> {
         None
+    }
+
+    /// 批量读取已授权账号的原生模型事实，不访问上游；None 沿用整号额度合同
+    async fn peer_model_facts(
+        &self,
+        _accounts: &[crate::model::accounts::AccountRecord],
+    ) -> Result<Option<BTreeMap<String, ProviderPeerAccountModels>>, ProviderAdminError> {
+        Ok(None)
     }
 
     /// 只读取原生 Provider 能力及账号类型，不执行网络或数据库查询
@@ -244,9 +280,9 @@ pub trait ProviderAdmin: Send + Sync {
         Ok(update.map_or_else(|| current.cloned(), Clone::clone))
     }
 
-    /// 提供最终套餐展示名称；未覆盖时采用通用的大驼峰格式
-    fn plan_type_display(&self, plan_type: &str) -> String {
-        default_plan_type_display(plan_type)
+    /// 仅根据 ID 能确定的展示名称；依赖上游描述的 Provider 返回空值
+    fn plan_type_display(&self, plan_type: &str) -> Option<String> {
+        Some(default_plan_type_display(plan_type))
     }
 
     /// 账号已经由控制面提交为不可调度状态，释放 Provider 持有的账号级运行时资源
@@ -436,6 +472,13 @@ pub trait ProviderAdmin: Send + Sync {
     ) -> Result<ProviderExport, ProviderAdminError>;
 }
 
+/// 内置 Provider 在启动时一次交付数据面、管理面与后台任务
+pub struct ProviderBundle {
+    pub core: Arc<dyn gateway_core::engine::provider::Provider>,
+    pub admin: Arc<dyn ProviderAdmin>,
+    pub workers: Vec<gateway_core::task::WorkerContribution>,
+}
+
 /// 启动时注册原生 Provider，按 ProviderKind 查找管理能力
 #[derive(Clone)]
 pub struct ProviderAdminRegistry {
@@ -443,8 +486,32 @@ pub struct ProviderAdminRegistry {
 }
 
 impl ProviderAdminRegistry {
+    pub(crate) fn pricing_source_scope(&self) -> crate::ports::pricing::PricingSourceScope {
+        crate::ports::pricing::PricingSourceScope {
+            catalogs: self
+                .providers
+                .iter()
+                .map(|(kind, provider)| (kind.to_string(), provider.pricing_source()))
+                .collect(),
+        }
+    }
+
     pub(crate) fn registered(&self) -> BTreeMap<ProviderKind, Arc<dyn ProviderAdmin>> {
         self.providers.as_ref().clone()
+    }
+
+    pub(crate) fn supported_pricing_bands(&self) -> BTreeMap<String, Vec<String>> {
+        self.providers
+            .iter()
+            .map(|(kind, provider)| {
+                let bands = provider
+                    .supported_pricing_bands()
+                    .iter()
+                    .map(|&band| band.to_owned())
+                    .collect();
+                (kind.to_string(), bands)
+            })
+            .collect()
     }
 
     pub fn pricing_catalog(&self) -> gateway_core::metering::PricingOverrides {
@@ -491,8 +558,14 @@ impl ProviderAdminRegistry {
         plan_type: &mut Option<String>,
         quota: Option<&ProviderQuota>,
     ) -> Option<String> {
-        if let Some(quota) = quota {
-            quota.fill_missing_plan_type(plan_type);
+        if let Some(quota) = quota
+            && let Some(display) = resolve_observed_plan(
+                plan_type,
+                quota.plan_type.as_deref(),
+                quota.plan_type_display.as_deref(),
+            )
+        {
+            return Some(display.to_owned());
         }
         self.plan_type_display(provider_kind, plan_type.as_deref())
     }
@@ -507,10 +580,10 @@ impl ProviderAdminRegistry {
         let provider = ProviderKind::new(provider_kind.to_owned())
             .ok()
             .and_then(|kind| self.require(&kind).ok());
-        Some(provider.map_or_else(
-            || default_plan_type_display(plan_type),
+        provider.map_or_else(
+            || Some(default_plan_type_display(plan_type)),
             |provider| provider.plan_type_display(plan_type),
-        ))
+        )
     }
 
     /// 返回所有已注册 Provider 的 Dashboard 上游身份画像

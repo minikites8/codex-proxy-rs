@@ -10,7 +10,7 @@ import { Check, ChevronDown, Laptop, Moon, PanelsTopLeft, Sparkles, Sun } from '
 import { isEqual } from 'es-toolkit'
 import { computed, shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { uiLocale } from '@/i18n/ui'
+import { uiLocale } from '@/i18n'
 
 import sceneArtwork from './theme-scenes.svg?no-inline'
 import ThemeColorTokenField from './ThemeColorTokenField.vue'
@@ -194,7 +194,6 @@ function seedOverridden(key: keyof ThemeSeedOverrides) {
           :class="activeProfile === preset.id ? 'bg-z-control-item-bg-active shadow-z-tertiary' : undefined"
           :aria-checked="activeProfile === preset.id"
           :aria-label="`${preset.label}: ${preset.description}`"
-          :title="preset.description"
           @click="emit('profile', preset.id)"
         >
           <svg

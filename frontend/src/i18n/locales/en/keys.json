@@ -1,15 +1,28 @@
 {
   "keys": {
+    "validity": {
+      "noExpiry": "No expiry",
+      "timeLimited": "Time-limited",
+      "label": "Key validity",
+      "startsAt": "Starts at",
+      "expiresAt": "Expires at",
+      "startDate": "Start date",
+      "endDate": "End date",
+      "week": "7 days",
+      "month": "30 days",
+      "invalidRange": "Expiry must be after the start time",
+      "scheduled": "Scheduled",
+      "expired": "Expired"
+    },
     "configuration": {
-      "description": "Save or merge the configuration below and then restart Codex",
       "platform": "Platform",
       "toggleWebSocket": "Switch WebSocket configuration",
+      "fullApiKeyNotAvailable": "Full API key not available",
+      "title": "Use API key",
       "importTo": "Import",
       "selectImportTool": "Choose a tool to import into",
       "ccSwitchDescription": "Manage AI client configurations",
-      "viewOnGitHub": "View {name} on GitHub",
-      "fullApiKeyNotAvailable": "Full API key not available",
-      "title": "Use API key"
+      "viewOnGitHub": "View {name} on GitHub"
     },
     "actions": {
       "editKey": "Edit key",
@@ -43,11 +56,9 @@
       "model": "Model",
       "other": "Other models ({count})",
       "unknownModel": "Unspecified model",
-      "knownCost": "Known USD costs only",
       "costShare": "Cost share",
       "peakRequests": "Peak daily requests",
       "activeDays": "Active days",
-      "includesEstimate": "Includes estimated costs",
       "empty": "No usage in this period",
       "missing": "No known values for this metric"
     },
@@ -69,7 +80,7 @@
       "dailyQuota": "Daily quota",
       "weeklyQuota": "Weekly quota",
       "keyQuotaReset": "Key quota reset",
-      "description": "Clear spending for the selected period, the reset date is set again on the next request",
+      "description": "Clear spending for the selected periods and start them again now",
       "targetKey": "Target key",
       "resetScope": "Reset scope",
       "currentlyUsed": "Currently used",
@@ -93,9 +104,9 @@
     "editor": {
       "description": "Set API key details, account groups, and usage limits",
       "namePlaceholder": "For example: Production",
-      "labelOptional": "Label (optional)",
+      "label": "Label",
       "forExampleBackendService": "For example: backend service",
-      "customKeyOptional": "Custom Key (optional)",
+      "customKey": "Custom Key",
       "keyPlaceholder": "Leave blank to generate a key",
       "upstreamIdentity": "Upstream identity",
       "dailyLimit": "Daily limit",

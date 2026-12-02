@@ -1,5 +1,10 @@
 {
   "accounts": {
+    "platformIcon": {
+      "label": "Account icon",
+      "default": "Default icon",
+      "clear": "Reset to default"
+    },
     "quotaSettings": {
       "badge": "Quota paused",
       "title": "Quota bucket settings",
@@ -19,8 +24,10 @@
     },
     "quota": {
       "general": "General quota",
-      "usageInThisWindow": "Usage in this window: {localUsageDisplay}",
-      "quotaUsed": "Quota used: {rate}",
+      "groups": {
+        "geminiModels": "Gemini models",
+        "claudeGptModels": "Claude and GPT models"
+      },
       "resets": "Resets: {resetAtDisplay}",
       "unobserved": "Awaiting quota data",
       "dailyRequests": "Daily requests",
@@ -34,7 +41,6 @@
       "autoUsePointsHelp": "Use available credits when the subscription limit is reached",
       "quotaPoints": "Credits",
       "point": "credits",
-      "requestsInThisWindow": "Requests in this window: {requestDisplay}",
       "requestCount": "Requests: {requestDisplay}",
       "statisticalRange": "Statistical range",
       "rolling": "Rolling {duration}",
@@ -49,17 +55,14 @@
       "forecastWeeklyMonthlyQuota": "Forecast weekly/monthly quota",
       "queryUnsupported": "Upstream quota queries are not supported",
       "quotaDetails": "Quota details",
+      "quotaManagement": "Quota management",
       "viewDetails": "View {detailTitle} details",
       "details": "{detailTitle} details",
       "statisticalMethod": "Statistical method",
       "rollingWindow": "Rolling window",
       "windowConsumption": "Window consumption",
       "resetTime": "Reset time",
-      "localTokens": "Locally accumulated tokens",
-      "totalTokensFor": "Total tokens for {windowLabelDisplay}",
-      "usageRateHelp": "Current usage percentage for the most recently used quota",
       "usageRate": "Usage rate",
-      "moreGroups": "{count} more quota groups, expand the account to view them",
       "windows": {
         "fiveHour": "5h limit",
         "daily": "Daily limit",
@@ -108,6 +111,9 @@
         "proxyUnreachable": "Could not connect to the account proxy — test it in Proxies",
         "proxyTunnelFailed": "Could not establish a tunnel through the account proxy — check its settings",
         "checkProxy": "The request could not be sent upstream — test the account proxy in Proxies",
+        "googleCredentials": "Google rejected the credentials for this account (401)",
+        "googleAccessDenied": "Google denied this account access to Antigravity (403)",
+        "googleVerification": "Sign in to Google and verify this account, then test again (403)",
         "upstreamUnavailable": "Upstream service temporarily unavailable",
         "timeout": "Upstream request timed out",
         "canceled": "Test canceled",
@@ -139,14 +145,11 @@
     },
     "credentials": {
       "accountName": "Account name",
-      "baseUrlHelp": "Enter the API base URL, endpoint paths are appended automatically",
       "apiPrefix": "API prefix",
       "apiKeyPlaceholder": "Leave blank to keep the current key",
       "enterUpstreamKey": "Enter the upstream key",
       "protocolLabel": "Upstream protocol",
       "transportLabel": "Transport",
-      "webSocketHelp": "WS requires upstream support for Responses WebSocket",
-      "messagesTransportHelp": "Messages upstreams use HTTP/SSE",
       "validation": {
         "urlLength": "Upstream API URL must not exceed 2,048 characters",
         "urlFormat": "Enter an HTTP or HTTPS URL without credentials, query parameters, or a fragment",
@@ -245,9 +248,9 @@
       "cleanupRemove": "Remove",
       "cleanupSelected": "Remove ({count})"
     },
-    "notes": {
-      "viewAccountNotes": "View account notes",
-      "title": "Account notes"
+    "identity": {
+      "notes": "Account notes",
+      "email": "Account email"
     },
     "overview": {
       "totalAccounts": "Total accounts",
@@ -299,7 +302,7 @@
       "downloadModelCatalog": "Download model catalog",
       "restoreState": "Reset status",
       "staleSelection": "Selected account data is out of date, select the accounts again",
-      "exportUnsupported": "Some selected accounts belong to providers that do not support export",
+      "exportUnsupported": "Some selected accounts do not support credential export",
       "deleted": "Account deleted",
       "deletedAccountDeletedAccounts": "Deleted {count} account | Deleted {count} accounts",
       "partialDeletion": "Deleted {count} accounts, the remaining accounts were not deleted: {value}",
@@ -331,14 +334,13 @@
       "tokensStructure": "Token usage",
       "cacheRead": "Cache read",
       "reasoning": "Reasoning",
-      "cacheWrites": "Cache writes",
       "modelUsageRanking": "Model usage",
       "totalTokens": "Total tokens",
-      "totalCharge": "Total cost",
       "totalCharges": "Total cost",
       "noModelUsageYet": "No model usage yet",
       "windows": {
         "daily": "Daily usage",
+        "recentWeek": "Last 7 days",
         "general": "Total usage",
         "weekly": "Weekly usage",
         "monthly": "Monthly usage",
@@ -358,8 +360,8 @@
       "batchImport": "Batch",
       "selectAccountPlatform": "Select account platform",
       "accountPlatform": "Account platform",
-      "maximumWordsOptional": "Maximum 500 words, optional",
-      "namePlaceholder": "Optional, applies only when importing one account",
+      "notesPlaceholder": "Up to 500 characters",
+      "namePlaceholder": "Leave blank to keep the original name. Applies to single-account imports.",
       "copyAccount": "Copy account",
       "accountCopied": "Account copied",
       "howToAddAccount": "How to add an account",
@@ -369,7 +371,7 @@
       "jsonDescription": "Paste or upload account JSON to import accounts or update matching credentials",
       "packageDescription": "Paste or upload a CPR account package to import accounts from multiple providers",
       "oauthDescription": "Import a {label} account through browser authorization",
-      "apiKeyDescription": "Connect an upstream service using Responses or Messages",
+      "apiKeyDescription": "Connect a {label} upstream using an API key",
       "pasteAccessTokenLineByLineIf": "Paste one access token per line (automatic renewal requires a refresh token)",
       "refreshTokenDescription": "Paste one refresh token per line, access tokens are obtained automatically during import",
       "accountSettings": "Account settings",
@@ -379,6 +381,8 @@
       "callbackLabel": "Callback URL or authorization code",
       "callbackAddress": "Callback address",
       "callbackPlaceholder": "Callback URL, ?code=...&state=..., or authorization code",
+      "fullCallbackHelp": "After authorizing, paste the full callback URL from your browser’s address bar.",
+      "fullCallbackPlaceholder": "Paste the full callback URL containing code and state",
       "bpsCallbackHelp": "Open the Excel authorization link, then paste the complete callback URL containing code and state",
       "callbackHelp": "Open the authorization link, authorize in your browser, then paste the callback URL or authorization code",
       "pasteOneAccessTokenPerLine": "Paste one Access token per line",
@@ -466,9 +470,7 @@
         "tokenActivityStatisticsMethod": "Token activity statistics method",
         "noTokenActivityYet": "No token activity yet",
         "noDailyActivity": "Daily token activity was not available for this request",
-        "tokenActivityHeatmap": "Token activity heatmap, {rangeLabel}",
-        "weekOfTokens": "Week of {dateDisplay}: {value} tokens",
-        "throughTokens": "Through {dateDisplay}: {value} tokens"
+        "tokenActivityHeatmap": "Token activity heatmap, {rangeLabel}"
       },
       "metrics": {
         "cumulativeNumberOfTokens": "Total tokens",
@@ -557,7 +559,6 @@
       "weeklyThreshold": "Weekly quota remaining ≤ {percent}%",
       "minutesInAdvance": "{leadMinutes} min in advance",
       "nextUse": "Scheduled expiry use: {nextConsumeAtDisplay}",
-      "limitReset": "Limit reset",
       "confirmLastReset": "Confirm last reset",
       "confirmResetAmount": "Confirm reset amount",
       "pendingAction": "View reset credits, an operation is awaiting confirmation",
@@ -667,7 +668,6 @@
       "startsOnNextUse": "Starts on next use",
       "link": "CPR Link",
       "observedAt": "Updated {time}",
-      "stale": "Data expired",
       "unauthorized": "Upstream access denied",
       "sharingDisabled": "Upstream sharing is disabled",
       "unsupported": "Upstream does not support CPR Link",

@@ -332,7 +332,7 @@ impl ReqwestGrokInferenceTransport {
     /// 单个进程缓存的账号隔离推理连接池上限
     pub const MAX_CACHED_ACCOUNT_CLIENTS: usize = MAX_CACHED_EGRESS_STATES;
 
-    /// 构建只允许官方 CLI proxy 的生产 transport
+    /// 构建复用执行链路的生产传输；OAuth 使用官方端点，API Key 使用账号绑定端点
     ///
     /// # Errors
     ///
@@ -363,6 +363,9 @@ impl ReqwestGrokInferenceTransport {
         };
         let client = entry
             .get_or_try_init(|| async {
+                if let Some(base_url) = binding.api_base_url() {
+                    return build_api_key_client(base_url, None, binding.outbound_proxy());
+                }
                 if binding.outbound_proxy().is_none()
                     && let Some(client) = self
                         .unbound_client
@@ -394,7 +397,11 @@ impl fmt::Debug for ReqwestGrokInferenceTransport {
 impl GrokInferenceTransport for ReqwestGrokInferenceTransport {
     fn execute(&self, request: GrokInferenceRequest) -> GrokInferenceTransportFuture<'_> {
         Box::pin(async move {
-            if !self.endpoint_policy.validate_inference(request.endpoint()) {
+            let valid_endpoint = request.binding().api_base_url().map_or_else(
+                || self.endpoint_policy.validate_inference(request.endpoint()),
+                |base| request.endpoint() == &super::config::api_endpoint(base, "responses"),
+            );
+            if !valid_endpoint {
                 return Err(GrokInferenceTransportError::new(
                     GrokInferenceTransportErrorKind::InvalidRequest,
                     UpstreamSendState::NotSent,
@@ -447,9 +454,25 @@ impl GrokInferenceTransport for ReqwestGrokInferenceTransport {
                 "headersMs": elapsed_millis(headers_started_at.elapsed()),
             }), response.headers().iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
             if !response.status().is_success() {
-                return Err(classify_inference_status(response, &trace)
-                    .await
-                    .with_transport_metrics(transport_metrics));
+                let api_key = request
+                    .binding()
+                    .api_base_url()
+                    .and_then(|_| {
+                        request
+                            .headers()
+                            .iter()
+                            .find(|header| header.name().eq_ignore_ascii_case("authorization"))
+                    })
+                    .and_then(|header| std::str::from_utf8(header.value()).ok())
+                    .and_then(|value| value.strip_prefix("Bearer "));
+                return Err(classify_inference_status(
+                    response,
+                    &trace,
+                    api_key,
+                    request.binding().api_base_url().is_none(),
+                )
+                .await
+                .with_transport_metrics(transport_metrics));
             }
             let http_version = upstream_http_version(response.version());
             let status_code = response.status().as_u16();
@@ -529,14 +552,15 @@ fn inference_transport_metrics(
     metrics
 }
 
-/// 官方 Grok CLI proxy 模型目录 GET transport
+/// 官方和 API Key 模型目录共用的 GET 传输
 pub struct ReqwestGrokModelCatalogTransport {
+    api_clients: EgressCache<(Url, Option<OutboundProxy>), Client>,
     clients: EgressCache<Option<OutboundProxy>, Client>,
     endpoint_policy: Arc<dyn GrokEndpointPolicy>,
 }
 
 impl ReqwestGrokModelCatalogTransport {
-    /// 构建只允许官方 CLI proxy `/v1/models` 的生产 transport
+    /// 构建模型目录传输，分别缓存官方与 API Key 出口客户端
     ///
     /// # Errors
     ///
@@ -546,6 +570,7 @@ impl ReqwestGrokModelCatalogTransport {
     ) -> Result<Self, GrokReqwestTransportBuildError> {
         let client = endpoint_policy.build_inference_client(Some(OAUTH_REQUEST_TIMEOUT), None)?;
         Ok(Self {
+            api_clients: EgressCache::new(),
             clients: EgressCache::with_entry(None, client),
             endpoint_policy,
         })
@@ -566,25 +591,36 @@ impl GrokModelCatalogTransport for ReqwestGrokModelCatalogTransport {
     fn execute(&self, request: GrokModelCatalogRequest) -> GrokModelCatalogTransportFuture<'_> {
         let endpoint_policy = self.endpoint_policy.clone();
         Box::pin(async move {
-            if !endpoint_policy.validate_model_catalog(request.endpoint()) {
+            if request.api_base_url.is_none()
+                && !endpoint_policy.validate_model_catalog(request.endpoint())
+            {
                 return Err(GrokModelCatalogTransportError::new(
                     GrokModelCatalogTransportErrorKind::Protocol,
                 ));
             }
-            let entry = self
-                .clients
-                .entry(request.outbound_proxy.clone())
-                .ok_or_else(|| {
-                    GrokModelCatalogTransportError::new(
-                        GrokModelCatalogTransportErrorKind::Transport,
-                    )
-                })?;
+            let entry = if let Some(base_url) = &request.api_base_url {
+                self.api_clients
+                    .entry((base_url.clone(), request.outbound_proxy.clone()))
+            } else {
+                self.clients.entry(request.outbound_proxy.clone())
+            }
+            .ok_or_else(|| {
+                GrokModelCatalogTransportError::new(GrokModelCatalogTransportErrorKind::Transport)
+            })?;
             let client = entry
                 .get_or_try_init(|| async {
-                    endpoint_policy.build_inference_client(
-                        Some(OAUTH_REQUEST_TIMEOUT),
-                        request.outbound_proxy.as_ref(),
-                    )
+                    if let Some(base_url) = &request.api_base_url {
+                        build_api_key_client(
+                            base_url,
+                            Some(OAUTH_REQUEST_TIMEOUT),
+                            request.outbound_proxy.as_ref(),
+                        )
+                    } else {
+                        endpoint_policy.build_inference_client(
+                            Some(OAUTH_REQUEST_TIMEOUT),
+                            request.outbound_proxy.as_ref(),
+                        )
+                    }
                 })
                 .await
                 .map_err(|_| {
@@ -689,6 +725,35 @@ impl GrokBillingTransport for ReqwestGrokModelCatalogTransport {
     }
 }
 
+fn build_api_key_client(
+    base_url: &Url,
+    timeout: Option<Duration>,
+    proxy: Option<&OutboundProxy>,
+) -> Result<Client, GrokReqwestTransportBuildError> {
+    let proxy = gateway_egress::for_destination(proxy, base_url)
+        .map_err(|_| GrokReqwestTransportBuildError::ClientInitialization)?;
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .redirect(Policy::none())
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .tcp_nodelay(true);
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy.expose_url())
+                .map_err(|_| GrokReqwestTransportBuildError::ClientInitialization)?,
+        );
+    }
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
+        .build()
+        .map_err(|_| GrokReqwestTransportBuildError::ClientInitialization)
+}
+
 fn build_official_client(
     dns_policy: GrokDnsResolutionPolicy,
     timeout: Option<Duration>,
@@ -699,14 +764,16 @@ fn build_official_client(
     let proxy = gateway_egress::for_destination(proxy, &target)
         .map_err(|_| GrokReqwestTransportBuildError::ClientInitialization)?;
     let mut builder = Client::builder()
-        // 工作区可能同时启用 native-tls；与官方 Grok CLI 一样显式固定 rustls，避免握手画像漂移
-        .use_rustls_tls()
+        // 显式冻结 Grok 的加密实现，避免其他 Provider 的全局初始化顺序改变握手画像
+        .use_preconfigured_tls(official_tls_config()?)
         .redirect(Policy::none())
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-        .http2_adaptive_window(true)
+        // 对齐 Grok 1.0.92 的初始流窗口与连接窗口，避免自适应模式降为 64 KiB
+        .http2_initial_stream_window_size(2 * 1024 * 1024)
+        .http2_initial_connection_window_size(5 * 1024 * 1024)
         .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
         .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
         .http2_keep_alive_while_idle(true)
@@ -728,6 +795,39 @@ fn build_official_client(
     builder
         .build()
         .map_err(|_| GrokReqwestTransportBuildError::ClientInitialization)
+}
+
+fn official_tls_config() -> Result<rustls::ClientConfig, GrokReqwestTransportBuildError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let (valid, invalid) =
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    // 沿用 reqwest 对系统证书库的容错：跳过无效根，仅在全部解析失败时拒绝构造
+    if valid == 0 && invalid > 0 {
+        return Err(GrokReqwestTransportBuildError::ClientInitialization);
+    }
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // Grok 1.0.92 尚未声明 ML-DSA；保留该版本的经典签名协商顺序与完整证书校验能力
+    let mapping = provider.signature_verification_algorithms.mapping;
+    let classical_end = mapping
+        .iter()
+        .position(|(scheme, _)| {
+            matches!(
+                scheme,
+                rustls::SignatureScheme::ML_DSA_44
+                    | rustls::SignatureScheme::ML_DSA_65
+                    | rustls::SignatureScheme::ML_DSA_87
+            )
+        })
+        .unwrap_or(mapping.len());
+    provider.signature_verification_algorithms.mapping = &mapping[..classical_end];
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| GrokReqwestTransportBuildError::ClientInitialization)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // 预构造配置不会继承 reqwest 默认的 ALPN 声明
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 fn valid_official_url(url: &Url, host: &str, path: Option<&str>) -> bool {
@@ -1092,6 +1192,8 @@ fn classify_inference_stream_error(error: reqwest::Error) -> GrokInferenceTransp
 async fn classify_inference_status(
     response: Response,
     trace: &TraceContext,
+    api_key: Option<&str>,
+    oauth: bool,
 ) -> GrokInferenceTransportError {
     let status = response.status();
     let retry_after = retry_after(&response);
@@ -1115,6 +1217,10 @@ async fn classify_inference_status(
             (None, Some(source))
         }
     };
+    let body = body.map(|body| match api_key {
+        Some(key) => super::upstream_error::redact_key(&body, key),
+        None => body,
+    });
     let raw = body.as_ref().map(|body| {
         gateway_core::error::RawUpstreamError::new(String::from_utf8_lossy(body).into_owned())
     });
@@ -1149,7 +1255,8 @@ async fn classify_inference_status(
             .unwrap_or(GrokInferenceTransportErrorKind::Unavailable),
         _ => GrokInferenceTransportErrorKind::Protocol,
     };
-    let credential_recovery_required = kind == GrokInferenceTransportErrorKind::Unauthorized;
+    let credential_recovery_required =
+        oauth && kind == GrokInferenceTransportErrorKind::Unauthorized;
     let mut error = GrokInferenceTransportError::new(kind, UpstreamSendState::Sent)
         .with_status(status_code)
         .with_response_facts(http_version, request_id);

@@ -203,6 +203,7 @@ async fn groups_aggregate_cross_provider_members_and_key_bindings_without_multip
     let (scope_revision, widened) = keys
         .update_client_key(
             UpdateClientKey {
+                validity: Default::default(),
                 peer_sharing: None,
                 request_profile_override_updates: Default::default(),
                 daily_limit_usd: None,
@@ -230,6 +231,7 @@ async fn groups_aggregate_cross_provider_members_and_key_bindings_without_multip
     let (restricted_revision, restricted) = keys
         .update_client_key(
             UpdateClientKey {
+                validity: Default::default(),
                 peer_sharing: None,
                 request_profile_override_updates: Default::default(),
                 daily_limit_usd: None,
@@ -449,6 +451,7 @@ async fn group_costs_should_include_statusless_websocket_but_reject_statusless_h
 fn new_key(id: &str, group_ids: Vec<AccountGroupId>) -> NewClientKey {
     let marker = char::from(id.as_bytes().last().copied().unwrap_or(b'k'));
     NewClientKey {
+        validity: Default::default(),
         peer_sharing: Default::default(),
         request_profile_overrides: Default::default(),
         budget: Default::default(),
@@ -523,6 +526,7 @@ async fn seed_group_cost_snapshot(
     routing_group_ids: &[&str],
     cost_amount: &str,
 ) {
+    // 费用归属不依赖请求耗时，避免午夜后回退一分钟将今日夹具写入前一天
     let routing_group_refs: Vec<String> = routing_group_ids
         .iter()
         .map(|id| (*id).to_owned())
@@ -531,7 +535,7 @@ async fn seed_group_cost_snapshot(
         "insert into model_requests (
            id, client_api_key_ref, operation, client_transport, requested_model_id, provider_kind, provider_account_ref, upstream_model_id, upstream_transport, attempt_count, upstream_send_state, downstream_committed_at, outcome, client_status_code, upstream_status_code, total_tokens, cost_source, cost_amount, cost_currency, started_at, recovery_lease_expires_at, completed_at, request_observation_json
          ) values (
-           $1, 'key-group-history', 'responses', 'http_sse', 'gpt-group', 'openai', $2, 'gpt-group', 'http_sse', 1, 'sent', now(), 'succeeded', 200, 200, 10, 'provider_reported', $4::numeric, 'USD', now() - interval '1 minute', now() + interval '5 minutes', now(),
+           $1, 'key-group-history', 'responses', 'http_sse', 'gpt-group', 'openai', $2, 'gpt-group', 'http_sse', 1, 'sent', now(), 'succeeded', 200, 200, 10, 'provider_reported', $4::numeric, 'USD', now(), now() + interval '5 minutes', now(),
            jsonb_strip_nulls(jsonb_build_object(
            'request', jsonb_build_object(
              'configRevision', 1,

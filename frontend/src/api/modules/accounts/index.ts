@@ -36,13 +36,12 @@ export type {
   AccountBatchUpdateResponse,
   AccountConcurrencyEntry,
   AccountConcurrencyPage,
+  AccountConnectionUpdate,
   AccountDeletionResponse,
   AccountListResponse,
   AccountPageMeta,
   AccountSummary,
   AccountUpdateResponse,
-  ApiKeyConfiguration,
-  BpsAccountOptions,
 } from './management'
 
 export {

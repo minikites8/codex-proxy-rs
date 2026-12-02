@@ -131,10 +131,6 @@
       "regionalConflict": "地区冲突",
       "parsingFailed": "解析失败",
       "exitNotRecognized": "出口未识别",
-      "ipv4AndIpv6EgressTimeZonesAre": "IPv4 与 IPv6 出口时区不一致",
-      "exitLocation": "出口地区：{label} · {timezone}",
-      "detectHelp": "测试代理时解析出口地区",
-      "customLocation": "自定义位置：{customLabel} · {timezone}",
       "custom": "自定义：{customLabel}"
     },
     "fields": {
@@ -154,7 +150,6 @@
       "selectProxy": "选择代理 {name}",
       "credentialsSaved": "代理凭据已保存",
       "underTest": "测试中",
-      "ms": "{message}（耗时 {latencyMs} ms）",
       "notTested": "未测试",
       "viewAccountsAssociatedWith": "查看 {name} 的 {count} 个关联账号",
       "disable": "确定禁用“{name}”吗？",
@@ -174,6 +169,23 @@
       "enableFirst": "启用此代理后可分配账号",
       "assignAction": "分配 ({count})",
       "assigned": "已将 {count} 个账号分配至“{name}”"
+    },
+    "targets": {
+      "manage": "管理站点",
+      "name": "站点名称",
+      "address": "HTTPS 地址",
+      "remove": "移除站点",
+      "add": "添加站点",
+      "skipped": "已跳过",
+      "custom": "自定义测试",
+      "site": "测试站点",
+      "run": "开始测试",
+      "empty": "还没有测试站点",
+      "shared": "所有代理共用这份站点列表",
+      "accessDenied": "拒绝访问",
+      "redirect": "重定向",
+      "detectedRegion": "已识别地区",
+      "includeSelected": "测试勾选的 {count} 个代理"
     }
   }
 }

@@ -40,6 +40,8 @@ pub enum ProviderErrorKind {
     RateLimited,
     /// Credential 配额耗尽
     QuotaExhausted,
+    /// 本地选号确认当前请求的全部可选账号额度耗尽
+    AccountPoolQuotaExhausted,
     /// 仍有符合条件的账号，但它们暂时没有可调度容量
     AccountCapacityUnavailable,
     ConcurrencyQueueFull,
@@ -82,6 +84,7 @@ impl ProviderErrorKind {
             Self::RequestPolicyDenied => "request_policy_denied",
             Self::RateLimited => "rate_limited",
             Self::QuotaExhausted => "quota_exhausted",
+            Self::AccountPoolQuotaExhausted => "account_pool_quota_exhausted",
             Self::AccountCapacityUnavailable => "account_capacity_unavailable",
             Self::ConcurrencyQueueFull => "concurrency_queue_full",
             Self::ConcurrencyQueueTimeout => "concurrency_queue_timeout",
@@ -183,6 +186,16 @@ pub struct ClientVisibleUpstreamError {
 }
 
 impl ClientVisibleUpstreamError {
+    /// Responses 客户端据此重新提交完整输入
+    #[must_use]
+    pub fn previous_response_not_found() -> Self {
+        Self::new(
+            "Previous response was not found. Retrying the full request.",
+            Some("previous_response_not_found".to_owned()),
+            Some("invalid_request_error".to_owned()),
+        )
+    }
+
     /// 原样保存结构化上游 `message`、`code` 和 `type`
     #[must_use]
     pub fn new(
@@ -542,9 +555,18 @@ struct ProviderErrorUpstreamValues {
 
 #[derive(Clone, Default)]
 struct ProviderErrorFailureObservation {
+    invalid_request_message: Option<&'static str>,
+    invalid_request_details: Option<RequestErrorDetails>,
     unreachable_proxy: Option<crate::upstream::ProxyEndpoint>,
     continuation_unavailable_reason: Option<&'static str>,
     connection: Option<ProviderConnectionObservation>,
+}
+
+/// 本地校验显式提供的协议字段，不从任意错误来源或请求值反推
+#[derive(Clone)]
+struct RequestErrorDetails {
+    code: &'static str,
+    parameter: Option<String>,
 }
 
 #[derive(Clone)]
@@ -579,6 +601,41 @@ impl ProviderError {
             client_visible_upstream_response: None,
             atomic_client_events: None,
         }
+    }
+
+    /// 本地请求校验只向客户端返回固定提示，内部原因仍独立保存
+    #[must_use]
+    pub fn invalid_request(message: &'static str) -> Self {
+        let mut error = Self::new(
+            ProviderErrorKind::InvalidRequest,
+            UpstreamSendState::NotSent,
+        );
+        error.failure_observation_mut().invalid_request_message = Some(message);
+        error
+    }
+
+    /// 附加本地请求校验的安全机器码与协议字段路径，禁止传入字段值
+    #[must_use]
+    pub fn with_request_details(mut self, code: &'static str, parameter: Option<&str>) -> Self {
+        self.failure_observation_mut().invalid_request_details = Some(RequestErrorDetails {
+            code,
+            parameter: parameter.map(str::to_owned),
+        });
+        self
+    }
+
+    /// 当前上游无法解析 Responses 历史，仅客户端持有完整输入可重放
+    #[must_use]
+    pub fn responses_replay_required(reason: &'static str, send_state: UpstreamSendState) -> Self {
+        Self::new(ProviderErrorKind::ContinuationRecoveryRequired, send_state)
+            .with_continuation_failure(ContinuationFailure::HistoryUnavailable)
+            .with_continuation_recovery_disposition(
+                ContinuationRecoveryDisposition::ClientReplayRequired,
+            )
+            .with_continuation_unavailable_reason(reason)
+            .with_client_visible_upstream_error(
+                ClientVisibleUpstreamError::previous_response_not_found(),
+            )
     }
 
     pub(crate) fn group_feature_denied(feature: DeniedGroupFeature) -> Self {
@@ -1036,8 +1093,60 @@ impl ProviderError {
         self.client_visible_upstream_response.as_deref()
     }
 
+    /// 将原失败携带的等待头补入客户端响应，保留响应中已有的值
+    pub fn extend_client_retry_headers(
+        &self,
+        headers: &mut Vec<ProviderResponseHeader>,
+        events: &[ProviderEvent],
+    ) {
+        let original = self.client_visible_upstream_response();
+        let body = std::cell::LazyCell::new(|| {
+            original.and_then(|response| serde_json::from_slice(response.body()).ok())
+        });
+        let event = events
+            .iter()
+            .rev()
+            .find_map(ProviderEvent::wire_event)
+            .map(|wire| wire.data());
+        for name in gateway_protocol::http::RETRY_AFTER_HEADERS {
+            if headers
+                .iter()
+                .any(|header| header.name().eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            if let Some(header) = original.and_then(|response| {
+                response
+                    .headers()
+                    .iter()
+                    .rev()
+                    .find(|header| header.name().eq_ignore_ascii_case(name))
+            }) {
+                headers.push(header.clone());
+                continue;
+            }
+            let read = |value| gateway_protocol::openai::events::error_event_header(value, name);
+            if let Some(value) = event
+                .and_then(read)
+                .or_else(|| body.as_ref().and_then(read))
+            {
+                headers.push(ProviderResponseHeader::new(
+                    name,
+                    Bytes::copy_from_slice(value.as_bytes()),
+                ));
+            }
+        }
+    }
+
     /// 绑定迁移完成后仅替换客户端恢复投影，保留原始失败的诊断与计费事实
-    pub(crate) fn with_client_recovery_from(mut self, recovery: Self) -> Self {
+    pub(crate) fn with_client_recovery_from(
+        mut self,
+        mut recovery: Self,
+        events: &[ProviderEvent],
+    ) -> Self {
+        if let Some(response) = recovery.client_visible_upstream_response.as_deref_mut() {
+            self.extend_client_retry_headers(&mut response.headers, events);
+        }
         if let Some(reason) = recovery.continuation_unavailable_reason() {
             self = self.with_continuation_unavailable_reason(reason);
         }
@@ -1212,8 +1321,16 @@ pub enum GatewayErrorKind {
     ConcurrencyQueueTimeout,
     /// Provider 的本地账号基础设施不可用
     ProviderInfrastructureUnavailable,
-    /// 上游限流
+    /// 请求频率受限
     RateLimited,
+    /// Provider 账号额度耗尽
+    QuotaExhausted,
+    /// 本地可选账号池额度耗尽
+    AccountPoolQuotaExhausted,
+    /// Client Key 每分钟请求数达到上限
+    KeyRateLimited,
+    /// Client Key 并发已满且未启用排队
+    KeyConcurrencyLimited,
     /// 当前客户端 Key 的费用预算耗尽
     BudgetExhausted,
     /// 上游暂不可用
@@ -1247,6 +1364,10 @@ impl GatewayErrorKind {
             Self::ConcurrencyQueueTimeout => "concurrency_queue_timeout",
             Self::ProviderInfrastructureUnavailable => "provider_infrastructure_unavailable",
             Self::RateLimited => "rate_limited",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::AccountPoolQuotaExhausted => "account_pool_quota_exhausted",
+            Self::KeyRateLimited => "key_rate_limited",
+            Self::KeyConcurrencyLimited => "key_concurrency_limited",
             Self::BudgetExhausted => "budget_exhausted",
             Self::UpstreamUnavailable => "upstream_unavailable",
             Self::MessageTooBig => "message_too_big",
@@ -1294,6 +1415,7 @@ pub struct GatewayError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct GatewayClientErrorDetails {
     code: Option<&'static str>,
+    parameter: Option<String>,
     retry_after: Option<Duration>,
 }
 
@@ -1309,6 +1431,20 @@ impl GatewayError {
             client_details: None,
             source: None,
         }
+    }
+
+    pub(crate) const fn concurrency_queue_full() -> Self {
+        Self::new(
+            GatewayErrorKind::ConcurrencyQueueFull,
+            "The gateway request queue is full.",
+        )
+    }
+
+    pub(crate) const fn concurrency_queue_timeout() -> Self {
+        Self::new(
+            GatewayErrorKind::ConcurrencyQueueTimeout,
+            "The request timed out in the gateway queue.",
+        )
     }
 
     #[must_use]
@@ -1362,11 +1498,15 @@ impl GatewayError {
             }
             ProviderErrorKind::InvalidRequest => Self::new(
                 GatewayErrorKind::InvalidRequest,
-                "Invalid upstream request.",
+                error
+                    .failure_observation
+                    .as_ref()
+                    .and_then(|details| details.invalid_request_message)
+                    .unwrap_or("Invalid upstream request."),
             ),
             ProviderErrorKind::SessionPolicyRestricted => Self::new(
                 GatewayErrorKind::InvalidRequest,
-                "No accounts are available under this conversation's restrictions.",
+                "Gateway session restrictions exclude all eligible accounts.",
             ),
             ProviderErrorKind::ContinuationRecoveryRequired => Self::new(
                 GatewayErrorKind::InvalidRequest,
@@ -1384,29 +1524,30 @@ impl GatewayError {
                 || Self::new(GatewayErrorKind::PolicyDenied, "Request blocked by policy."),
                 Self::from,
             ),
-            ProviderErrorKind::RateLimited | ProviderErrorKind::QuotaExhausted => Self::new(
-                GatewayErrorKind::RateLimited,
-                "Upstream capacity is temporarily unavailable.",
+            ProviderErrorKind::RateLimited => {
+                Self::new(GatewayErrorKind::RateLimited, "Request rate limit reached.")
+            }
+            ProviderErrorKind::QuotaExhausted => Self::new(
+                GatewayErrorKind::QuotaExhausted,
+                "Account quota is exhausted.",
             ),
-            ProviderErrorKind::ConcurrencyQueueFull => Self::new(
-                GatewayErrorKind::ConcurrencyQueueFull,
-                "Request queue is full.",
+            ProviderErrorKind::AccountPoolQuotaExhausted => Self::new(
+                GatewayErrorKind::AccountPoolQuotaExhausted,
+                "No eligible gateway account has quota for this request.",
             ),
-            ProviderErrorKind::ConcurrencyQueueTimeout => Self::new(
-                GatewayErrorKind::ConcurrencyQueueTimeout,
-                "Request queue wait timed out.",
-            ),
+            ProviderErrorKind::ConcurrencyQueueFull => Self::concurrency_queue_full(),
+            ProviderErrorKind::ConcurrencyQueueTimeout => Self::concurrency_queue_timeout(),
             ProviderErrorKind::AccountCapacityUnavailable => Self::new(
                 GatewayErrorKind::AccountCapacityUnavailable,
-                "All eligible upstream accounts are temporarily busy.",
+                "The gateway account pool is busy.",
             ),
             ProviderErrorKind::NoEligibleAccount => Self::new(
                 GatewayErrorKind::NoAvailableProvider,
-                "No upstream provider is available for this request.",
+                "The gateway found no eligible account for this request.",
             ),
             ProviderErrorKind::ProviderInfrastructureUnavailable => Self::new(
                 GatewayErrorKind::ProviderInfrastructureUnavailable,
-                "Upstream accounts are temporarily inaccessible.",
+                "Gateway account selection is temporarily unavailable.",
             ),
             ProviderErrorKind::Timeout => {
                 Self::new(GatewayErrorKind::Timeout, "Upstream request timed out.")
@@ -1427,6 +1568,17 @@ impl GatewayError {
                 "Upstream service is unavailable.",
             ),
         };
+        let mut gateway = gateway;
+        if gateway.kind() == GatewayErrorKind::InvalidRequest
+            && let Some(details) = error
+                .failure_observation
+                .as_ref()
+                .and_then(|observation| observation.invalid_request_details.as_ref())
+        {
+            let client = gateway.client_details.get_or_insert_with(Default::default);
+            client.code = Some(details.code);
+            client.parameter.clone_from(&details.parameter);
+        }
         let gateway = match error.diagnostic() {
             Some(diagnostic) => gateway.with_diagnostic(diagnostic.clone()),
             None => gateway,
@@ -1497,6 +1649,14 @@ impl GatewayError {
                     .as_ref()
                     .and_then(|details| details.code)
             })
+    }
+
+    /// 返回本地校验明确标注的协议字段路径，不包含请求值
+    #[must_use]
+    pub fn client_error_parameter(&self) -> Option<&str> {
+        self.client_details
+            .as_ref()
+            .and_then(|details| details.parameter.as_deref())
     }
 }
 

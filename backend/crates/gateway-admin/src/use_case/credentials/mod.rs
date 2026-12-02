@@ -40,6 +40,20 @@ impl CredentialsService {
         }
     }
 
+    /// 已有账号的凭据操作按已保存的归属选择 Provider
+    pub async fn for_account(
+        &self,
+        account_id: &ProviderAccountId,
+    ) -> Result<ProviderCredentials, AdminError> {
+        let account = self
+            .accounts
+            .load_account_record(account_id)
+            .await
+            .map_err(|error| super::map_store_error(error, "provider credentials"))?
+            .ok_or_else(|| AdminError::not_found("账号不存在"))?;
+        self.for_provider(&account.provider_kind)
+    }
+
     pub fn for_provider(&self, kind: &ProviderKind) -> Result<ProviderCredentials, AdminError> {
         let provider = self
             .providers
@@ -52,19 +66,5 @@ impl CredentialsService {
             self.snapshot.clone(),
             self.upstream_info.clone(),
         ))
-    }
-
-    /// 账号连接变更使用持久化的 Provider 归属，不由 API 指定平台
-    pub async fn for_account(
-        &self,
-        id: &ProviderAccountId,
-    ) -> Result<ProviderCredentials, AdminError> {
-        let details = self
-            .accounts
-            .credential_details_by_id(id)
-            .await
-            .map_err(|error| super::map_store_error(error, "provider account credentials"))?
-            .ok_or_else(|| AdminError::not_found("服务商凭据不存在"))?;
-        self.for_provider(&details.credential.provider_kind)
     }
 }

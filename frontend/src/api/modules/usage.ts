@@ -87,16 +87,19 @@ export interface UsageErrorFacts {
   errorCode: string | null
   errorKind: string | null
   websocketCloseCode: number | null
+  retryAfterMs: number | null
   continuationUnavailableReason: string | null
   upstreamConnectionExitReason: string | null
   recovered: boolean
 }
 
 export interface UsageListRecord extends UsageErrorFacts {
+  platformIcon?: string | null
   logicalOutcome: string
   clientStatusCode: number | null
   upstreamStatusCode: number | null
   errorMessage: string | null
+  upstreamErrorMessage: string | null
   clientApiKeyName: string | null
   id: string
   provider: string | null
@@ -139,7 +142,6 @@ export interface UsageRecord extends UsageErrorFacts {
     closeReason: string | null
     lastEventType: string | null
   } | null
-  retryAfterMs: number | null
   id: string
   requestId: string
   clientApiKeyId: string | null
@@ -382,8 +384,11 @@ export type UsageMetricResponse<M extends keyof UsageMetricData> = {
 }[M]
 
 export interface UsageDiagnosticItem {
+  providers: string[]
+  platformIcon: string | null
   key: string
   name: string
+  accountEmail: string | null
   authenticationKind: string | null
   accountPlanType: string | null
   accountPlanTypeDisplay: string | null

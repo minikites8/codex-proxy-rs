@@ -35,8 +35,8 @@ use crate::credential::{
     CODEX_AUTHENTICATION_KIND_OAUTH, CodexCredentialRepository, CodexSelectionModel,
     SelectCodexProviderEndpointCredential,
 };
+use crate::profile::CodexWireProfile;
 use crate::transport::headers::websocket_header_pairs;
-use crate::transport::profile::CodexWireProfile;
 use crate::transport::websocket::{connect_live_sideband, into_live_relay};
 use crate::transport::{CODEX_REALTIME_CALLS_PATH, CodexRequestContext};
 
@@ -317,7 +317,7 @@ impl CodexProvider {
         );
         if !context.is_diagnostic_required_account() {
             self.selector
-                .validate_translated_selection(
+                .validate_selected_affinity(
                     &mut lease,
                     session_affinity.as_ref(),
                     None,

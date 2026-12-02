@@ -34,6 +34,17 @@ use provider_openai::credential::{
 use secrecy::SecretString;
 use tokio::sync::oneshot;
 
+pub(crate) fn quota_header_observations(
+    headers: &[(String, String)],
+    observed_at: SystemTime,
+) -> [provider_openai::transport::CodexRateLimitObservation; 1] {
+    [provider_openai::transport::CodexRateLimitObservation {
+        rate_limits: gateway_protocol::openai::events::parse_rate_limit_headers(headers)
+            .expect("quota headers"),
+        observed_at,
+    }]
+}
+
 #[derive(Clone)]
 struct StoredAccount {
     account: ProviderAccount,
@@ -474,6 +485,7 @@ impl ProviderAccountStore for MemoryAccountStore {
     async fn list_for_provider(
         &self,
         provider: &ProviderKind,
+        include_disabled: bool,
     ) -> Result<Vec<ProviderAccount>, StoreError> {
         self.provider_list_reads.fetch_add(1, Ordering::SeqCst);
         if self.fail_provider_listing.load(Ordering::SeqCst) {
@@ -485,13 +497,15 @@ impl ProviderAccountStore for MemoryAccountStore {
                 ),
             ));
         }
-        // 与 Postgres 实现的调度列表语义一致：停用账号不进入常规候选
         Ok(self
             .accounts
             .lock()
             .expect("account store lock")
             .values()
-            .filter(|stored| stored.account.provider() == provider && stored.account.enabled())
+            .filter(|stored| {
+                stored.account.provider() == provider
+                    && (include_disabled || stored.account.enabled())
+            })
             .map(|stored| stored.account.clone())
             .collect())
     }
@@ -1038,6 +1052,7 @@ impl ProviderLeasePort for TestLeaseCoordinator {
                             .cloned()
                             .unwrap_or(AccountRuntimeSignals {
                                 in_flight: 0,
+                                recent_requests: 0,
                                 last_started_at: None,
                                 quota_reset_at: None,
                                 quota_reset_windows: None,
@@ -1522,7 +1537,7 @@ pub(crate) fn account_policy() -> gateway_core::account::AccountSelectionPolicy 
         gateway_core::account::RotationStrategy::Smart,
         NonZeroU32::new(2).expect("nonzero concurrency"),
     )
-    .with_openai_account_affinity(gateway_core::account::AccountAffinity::Strict)
+    .with_account_affinity(gateway_core::account::AccountAffinity::Strict)
 }
 
 type CooldownReadHook =

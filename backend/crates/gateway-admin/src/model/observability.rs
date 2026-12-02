@@ -783,6 +783,7 @@ pub struct AccountRequestBucket {
 /// Dashboard 中一个账号的完整用量事实
 #[derive(Debug, Clone, PartialEq)]
 pub struct DashboardAccountUsage {
+    pub platform_icon: Option<String>,
     pub upstream: Option<super::upstream_info::ProviderUpstreamInfo>,
     pub account_id: String,
     pub provider_kind: String,
@@ -888,11 +889,14 @@ impl UsageErrorOrigin {
 }
 
 /// 使用记录表格的窄读模型
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct UsageListRecord {
+    pub platform_icon: Option<String>,
     pub outcome: RequestOutcome,
     /// 已保存的上游错误对象含非空字符串 code、type 或 message
     pub has_upstream_error: bool,
+    pub upstream_error_message: Option<String>,
+    pub retry_after_ms: Option<u64>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
     pub error_kind: Option<String>,
@@ -957,6 +961,17 @@ pub struct UsageListRecord {
     pub subagent_kind: Option<String>,
     pub compact: bool,
     pub started_at: DateTime<Utc>,
+}
+
+// 上游错误原文只交付给管理端，避免整行调试输出带出正文
+impl std::fmt::Debug for UsageListRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UsageListRecord")
+            .field("id", &self.id)
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
 }
 
 /// 受控请求详情中的上游错误字段，不参与错误分类或普通日志输出
@@ -1167,9 +1182,12 @@ pub struct DiagnosticsObservation {
 pub struct DiagnosticObservation {
     pub key: String,
     pub name: String,
-    pub account_provider_kind: Option<String>,
+    pub account_email: Option<String>,
+    pub providers: Vec<String>,
+    pub platform_icon: Option<String>,
     pub account_authentication_kind: Option<String>,
     pub account_plan_type: Option<String>,
+    pub account_plan_type_display: Option<String>,
     pub request_count: u64,
     pub success_count: u64,
     pub failure_count: u64,
@@ -1639,8 +1657,11 @@ pub struct UsageInsight {
 /// 已完成分母计算的诊断项
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiagnosticsItem {
+    pub providers: Vec<String>,
+    pub platform_icon: Option<String>,
     pub key: String,
     pub name: String,
+    pub account_email: Option<String>,
     pub account_authentication_kind: Option<String>,
     pub account_plan_type: Option<String>,
     /// 仅账号维度补充当前互联识别结果

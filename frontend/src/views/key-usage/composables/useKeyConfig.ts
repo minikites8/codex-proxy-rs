@@ -1,15 +1,13 @@
-import { computed, onScopeDispose, shallowRef } from 'vue'
-import { getKeyUsageConfig } from '@/api/modules/key-usage'
+import { onScopeDispose, shallowRef } from 'vue'
+import { getKeyUsageConfig } from '@/api'
 import { useCopyText } from '@/composables/useCopyText'
 import { useRequestState } from '@/composables/useRequestState'
-import { resolveServiceRootUrl } from '@/utils/client'
 
 export function useKeyConfig() {
   const showConfig = shallowRef(false)
   const configKey = shallowRef<{ name: string, key: string } | null>(null)
   const request = useRequestState()
   const copyText = useCopyText()
-  const apiBaseUrl = computed(() => `${resolveServiceRootUrl()}/v1`)
 
   async function openConfig() {
     if (request.loading.value)
@@ -45,7 +43,6 @@ export function useKeyConfig() {
     showConfig,
     configKey,
     configuring: request.loading,
-    apiBaseUrl,
     openConfig,
     copyConfig,
   }

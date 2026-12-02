@@ -2,10 +2,18 @@
 //!
 //! 本 crate 只处理 wire contract，不包含 Provider 认证、路由、重试或传输策略
 
+mod capabilities;
+
+/// 跨协议 HTTP 传输头与重试时间
+pub mod http;
+
 /// OpenAI wire contract
 pub mod openai;
 
-/// Anthropic Messages 与 Responses 的线协议转换
+/// Google GenAI 原生生成协议
+pub mod genai;
+
+/// Anthropic Messages 原生解析、计量与流聚合
 pub mod anthropic;
 
 /// 协议请求中的共享能力事实
@@ -16,3 +24,9 @@ pub mod peer;
 
 /// Basispoints 请求与客户端工具的双向协议转换
 pub mod bps;
+
+/// Chat Completions 直接转换
+pub mod chat_completions;
+
+/// 原生协议与 Chat 的系统指令定位及局部替换
+pub mod prompt_rewrite;

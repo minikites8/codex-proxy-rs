@@ -24,8 +24,7 @@ impl CodexCredentialCatalogService {
                         continue;
                     }
                 };
-            let (models, _, _) = decoded.into_parts();
-            let content = Arc::new(CatalogContent::new(models, &group.document));
+            let content = Arc::new(CatalogContent::new(decoded));
             for a in group.accounts {
                 let scope = CodexCatalogScope {
                     account_id: a.account_id,
@@ -243,7 +242,7 @@ impl CodexCredentialCatalogService {
         }
         let revision = self.state_revision()?;
         let now = SystemTime::now();
-        let accounts = self.repository.list_for_provider().await?;
+        let accounts = self.repository.list_for_provider(false).await?;
         let current: BTreeMap<_, _> = accounts
             .into_iter()
             .filter(|a| eligible_catalog_account(a, now))

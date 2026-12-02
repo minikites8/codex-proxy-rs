@@ -154,7 +154,7 @@ async fn update_detail_should_compress_json_starting_at_one_kib() {
         let fixture =
             AdminTestFixture::with_system(Arc::new(ProgressSystem { notes: Some(notes) })).await;
         fixture.auth.insert_session("valid-session");
-        crate::openai::api_router_with_admin(fixture.services)
+        crate::data_plane::api_router_with_admin(fixture.services)
             .oneshot(
                 Request::builder()
                     .uri("/api/admin/system/update/detail")
@@ -216,7 +216,7 @@ impl SystemOperations for ProgressSystem {
                 available_channels: vec![SystemUpdateChannel::Stable, SystemUpdateChannel::Beta],
             },
             current_version: "0.1.0".into(),
-            latest_version: "0.2.0".into(),
+            latest_version: Some("0.2.0".into()),
             has_update: true,
             deployment_mode: "docker".into(),
             build_type: "release".into(),

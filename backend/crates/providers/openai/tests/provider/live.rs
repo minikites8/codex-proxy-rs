@@ -711,7 +711,7 @@ async fn verify_live_call_identity() {
     };
     use gateway_core::live::LiveHangupRequest;
     use provider_openai::credential::{CodexCredentialAdmin, ImportCodexOAuthCredential};
-    use provider_openai::transport::profile::CodexWireProfile;
+    use provider_openai::profile::CodexWireProfile;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
     let profile = CodexWireProfile {
@@ -754,7 +754,14 @@ async fn verify_live_call_identity() {
                     gateway_core::engine::ModelRequestId::new("req_live_frozen_profile").unwrap(),
                     ClientApiKeyId::new("key_openai_contract").unwrap(),
                 )
-                .with_request_profile(Some(opaque_profile(&profile))),
+                .with_request_profile(Some(opaque_profile(&profile)))
+                .with_openai_request_settings(
+                    gateway_core::settings::OpenAiRequestSettings {
+                        residency: Some("us".to_owned()),
+                        account_routing_override: None,
+                        ..Default::default()
+                    },
+                ),
                 std::num::NonZeroU32::new(1).unwrap(),
                 std::time::SystemTime::now() + std::time::Duration::from_secs(30),
                 crate::support::account_policy(),
@@ -952,7 +959,7 @@ async fn verify_live_call_identity() {
 #[cfg(target_os = "linux")]
 fn assert_live_profile(
     headers: &reqwest::header::HeaderMap,
-    profile: &provider_openai::transport::profile::CodexWireProfile,
+    profile: &provider_openai::profile::CodexWireProfile,
     authorization: &str,
 ) {
     assert_eq!(headers["user-agent"], profile.user_agent());

@@ -4,10 +4,6 @@ use crate::BpsError;
 use serde::Deserialize;
 use url::Url;
 
-pub(crate) const PROVIDER: &str = "bps";
-pub(crate) const CLIENT_ID: &str = "app_fnr0pYvVwwFDocDumLG3H2Bp";
-pub(crate) const REDIRECT_URI: &str = "https://bps.openai.com/basispoints/extension/360590d7-f8f9-4d88-bf75-0edfe0a4b9f3/auth/callback";
-
 /// BPS 生成请求使用的上游传输
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

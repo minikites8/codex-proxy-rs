@@ -22,8 +22,8 @@ pub(super) fn settings_with_margin(refresh_margin_seconds: u64) -> RuntimeSettin
             ("grok-latest".to_owned(), "grok-4.5".to_owned()),
         ]),
         values: gateway_admin::model::settings::RuntimeSettingsValues {
-            openai_oauth_guardian_review_model: true,
-            openai_request_country: Default::default(),
+            openai_websocket_pool: Default::default(),
+            openai_request_settings: Default::default(),
             codex_privacy_policy: Default::default(),
             request_location_enabled: false,
             request_location: Default::default(),
@@ -37,9 +37,9 @@ pub(super) fn settings_with_margin(refresh_margin_seconds: u64) -> RuntimeSettin
             switch_account_on_queue_failure: false,
             max_retry_after_seconds: 240,
             openai_guardian_reserved_concurrency: 0,
-            openai_account_affinity: gateway_core::account::AccountAffinity::Relaxed,
+            account_affinity: gateway_core::account::AccountAffinity::Relaxed,
             max_account_rotations: 3,
-            openai_session_affinity_ttl_hours: 24,
+            session_affinity_ttl_hours: 24,
             responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
             smart_scheduling: gateway_core::account::SmartSchedulingConfig::default(),
             quota_reset_window_weights: gateway_core::account::ResetWindowWeights::default(),
@@ -48,6 +48,7 @@ pub(super) fn settings_with_margin(refresh_margin_seconds: u64) -> RuntimeSettin
             usage_retention_days: 31,
             ops_event_retention_days: 30,
             audit_retention_days: 90,
+            prompt_rewrite_rules: Vec::new(),
             account_error_protection: enabled_protection(),
             account_warmup_enabled: false,
             account_warmup_cron: "0 8 * * *".to_owned(),
@@ -63,6 +64,38 @@ pub(super) fn settings_with_margin(refresh_margin_seconds: u64) -> RuntimeSettin
 fn runtime_settings_keep_account_rotation_global() {
     let settings = settings_with_margin(3_600);
     assert!(settings.validate().is_ok());
+}
+
+#[tokio::test]
+async fn prompt_rewrite_order_and_scope_round_trip_into_the_runtime_snapshot() {
+    use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
+    let Some(database) = TestDatabase::create("prompt_rewrite").await else {
+        return;
+    };
+    let repository = PgRuntimeSettingsRepository::new(database.pool.clone());
+    let before = repository.load_runtime_settings().await.unwrap();
+    assert!(before.values.prompt_rewrite_rules.is_empty());
+    let expected = serde_json::json!([
+        {"name":"客户端身份","providers":["antigravity","xai"],"matchMode":"prefix", "pattern":"example","replacement":"first"},
+        {"name":"全局身份","providers":[],"matchMode":"prefix", "pattern":"example","replacement":"second"}
+    ]);
+    let mut update = settings_with_margin(300);
+    update.values.prompt_rewrite_rules = serde_json::from_value(expected.clone()).unwrap();
+    repository.update_runtime_settings(update).await.unwrap();
+    let after = repository.load_runtime_settings().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(after.values.prompt_rewrite_rules).unwrap(),
+        expected
+    );
+    let snapshot = PgRuntimeSnapshotRepository::new(database.pool.clone())
+        .load_runtime_snapshot()
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(snapshot.settings).unwrap()["prompt_rewrite_rules"],
+        expected
+    );
+    database.close().await;
 }
 
 #[tokio::test]
@@ -575,7 +608,7 @@ async fn retry_after_limit_defaults_and_updates_reach_the_runtime_snapshot() {
 
 #[tokio::test]
 async fn openai_request_settings_round_trip_into_snapshot() {
-    use gateway_core::account::OpenAiRequestCountry;
+    use gateway_core::settings::OpenAiRequestCountry;
     use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
     let Some(database) = TestDatabase::create("openai_request_settings").await else {
         return;
@@ -583,10 +616,23 @@ async fn openai_request_settings_round_trip_into_snapshot() {
     let repository = PgRuntimeSettingsRepository::new(database.pool.clone());
     let snapshots = PgRuntimeSnapshotRepository::new(database.pool.clone());
     let initial = snapshots.load_runtime_snapshot().await.unwrap();
-    assert!(initial.settings.openai_oauth_guardian_review_model());
     assert_eq!(
-        initial.settings.openai_request_country(),
-        &OpenAiRequestCountry::FollowLocation {}
+        initial
+            .settings
+            .openai_request_settings()
+            .residency
+            .as_deref(),
+        None
+    );
+    assert!(
+        initial
+            .settings
+            .openai_request_settings()
+            .oauth_guardian_review_model
+    );
+    assert_eq!(
+        initial.settings.openai_request_settings().request_country,
+        OpenAiRequestCountry::Default {}
     );
 
     for (enabled, country) in [
@@ -601,18 +647,48 @@ async fn openai_request_settings_round_trip_into_snapshot() {
         (false, OpenAiRequestCountry::Default {}),
     ] {
         let mut update = settings_with_margin(600);
-        update.values.openai_oauth_guardian_review_model = enabled;
-        update.values.openai_request_country = country.clone();
+        let headers = gateway_core::settings::OpenAiRequestSettings {
+            request_country: country.clone(),
+            oauth_guardian_review_model: enabled,
+            residency: enabled.then(|| "us".to_owned()),
+            account_routing_override: enabled.then(|| "us_cr".to_owned()),
+        };
+        update.values.openai_request_settings = headers.clone();
         repository.update_runtime_settings(update).await.unwrap();
         let saved = repository.load_runtime_settings().await.unwrap();
-        assert_eq!(saved.values.openai_oauth_guardian_review_model, enabled);
-        assert_eq!(saved.values.openai_request_country, country);
-        let snapshot = snapshots.load_runtime_snapshot().await.unwrap();
         assert_eq!(
-            snapshot.settings.openai_oauth_guardian_review_model(),
+            saved
+                .values
+                .openai_request_settings
+                .oauth_guardian_review_model,
             enabled
         );
-        assert_eq!(snapshot.settings.openai_request_country(), &country);
+        assert_eq!(
+            saved.values.openai_request_settings.request_country,
+            country
+        );
+        assert_eq!(saved.values.openai_request_settings, headers);
+        assert_eq!(
+            gateway_core::provider_ports::ProviderRuntimePolicyPort::load_openai_request_settings(
+                &repository
+            )
+            .await
+            .unwrap(),
+            headers
+        );
+        let snapshot = snapshots.load_runtime_snapshot().await.unwrap();
+        assert_eq!(
+            snapshot
+                .settings
+                .openai_request_settings()
+                .oauth_guardian_review_model,
+            enabled
+        );
+        assert_eq!(
+            snapshot.settings.openai_request_settings().request_country,
+            country
+        );
+        assert_eq!(snapshot.settings.openai_request_settings(), &headers);
         assert_eq!(snapshot.config_revision, saved.config_revision);
     }
     for invalid in [
@@ -623,7 +699,7 @@ async fn openai_request_settings_round_trip_into_snapshot() {
     ] {
         assert!(
             sqlx::query(
-                "update runtime_settings set openai_request_country_json = $1 where id = 1"
+                "update runtime_settings set openai_request_settings_json = jsonb_set(openai_request_settings_json, '{requestCountry}', $1) where id = 1"
             )
             .bind(sqlx::types::Json(invalid))
             .execute(&database.pool)
@@ -1258,26 +1334,23 @@ async fn account_affinity_defaults_and_updates_reach_the_snapshot() {
     };
     let repository = PgRuntimeSettingsRepository::new(database.pool.clone());
     let before = repository.load_runtime_settings().await.unwrap();
-    assert_eq!(
-        before.values.openai_account_affinity,
-        AccountAffinity::Strict
-    );
+    assert_eq!(before.values.account_affinity, AccountAffinity::Strict);
     assert_eq!(before.values.max_account_rotations, 3);
-    assert_eq!(before.values.openai_session_affinity_ttl_hours, 24);
+    assert_eq!(before.values.session_affinity_ttl_hours, 24);
     for (mode, budget, ttl) in [
         (AccountAffinity::Preferred, 3, 24),
         (AccountAffinity::Strict, 31, 168),
         (AccountAffinity::Relaxed, 0, 720),
     ] {
         let mut update = settings_with_margin(3600);
-        update.values.openai_account_affinity = mode;
+        update.values.account_affinity = mode;
         update.values.max_account_rotations = budget;
-        update.values.openai_session_affinity_ttl_hours = ttl;
+        update.values.session_affinity_ttl_hours = ttl;
         repository.update_runtime_settings(update).await.unwrap();
         let loaded = repository.load_runtime_settings().await.unwrap();
         assert_eq!(
             (
-                loaded.values.openai_account_affinity,
+                loaded.values.account_affinity,
                 loaded.values.max_account_rotations
             ),
             (mode, budget)
@@ -1290,7 +1363,7 @@ async fn account_affinity_defaults_and_updates_reach_the_snapshot() {
         assert_eq!(
             (
                 serde_json::from_value::<AccountAffinity>(
-                    snapshot_values["openai_account_affinity"].clone()
+                    snapshot_values["account_affinity"].clone()
                 )
                 .unwrap(),
                 snapshot_values["max_account_rotations"].as_u64().unwrap()
@@ -1298,18 +1371,18 @@ async fn account_affinity_defaults_and_updates_reach_the_snapshot() {
             (mode, u64::from(budget))
         );
         assert!(snapshot.config_revision > before.config_revision);
-        assert_eq!(loaded.values.openai_session_affinity_ttl_hours, ttl);
-        assert_eq!(snapshot_values["openai_session_affinity_ttl_hours"], ttl);
+        assert_eq!(loaded.values.session_affinity_ttl_hours, ttl);
+        assert_eq!(snapshot_values["session_affinity_ttl_hours"], ttl);
     }
     let mut invalid = settings_with_margin(3600);
     invalid.values.max_account_rotations = 32;
     assert!(repository.update_runtime_settings(invalid).await.is_err());
     for sql in [
-        "update runtime_settings set openai_session_affinity_ttl_hours = 0 where id = 1",
-        "update runtime_settings set openai_session_affinity_ttl_hours = 721 where id = 1",
+        "update runtime_settings set session_affinity_ttl_hours = 0 where id = 1",
+        "update runtime_settings set session_affinity_ttl_hours = 721 where id = 1",
         "update runtime_settings set max_account_rotations = 32 where id = 1",
         "update runtime_settings set max_account_rotations = -1 where id = 1",
-        "update runtime_settings set openai_account_affinity = 'unknown' where id = 1",
+        "update runtime_settings set account_affinity = 'unknown' where id = 1",
     ] {
         assert!(sqlx::query(sql).execute(&database.pool).await.is_err());
     }
@@ -1391,5 +1464,39 @@ async fn protection_revision_tracks_only_policy_changes_and_survives_return_to_p
     assert!(
         final_settings.account_error_protection_revision > same.account_error_protection_revision
     );
+    database.close().await;
+}
+
+#[tokio::test]
+async fn websocket_pool_settings_round_trip_into_runtime_snapshot() {
+    use gateway_core::settings::OpenAiWebSocketPoolSettings;
+    use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
+    let Some(database) = TestDatabase::create("websocket_pool").await else {
+        return;
+    };
+    let repository = PgRuntimeSettingsRepository::new(database.pool.clone());
+    let before = repository.load_runtime_settings().await.unwrap();
+    assert_eq!(
+        before.values.openai_websocket_pool,
+        OpenAiWebSocketPoolSettings::default()
+    );
+    let expected = OpenAiWebSocketPoolSettings {
+        max_age_ms: 60_000,
+        max_connecting: 3,
+        fast_path_budget_ms: 1_500,
+        idle_timeout_ms: 1_000,
+        stream_idle_timeout_ms: 0,
+    };
+    let mut update = settings_with_margin(300);
+    update.values.openai_websocket_pool = expected;
+    repository.update_runtime_settings(update).await.unwrap();
+    let after = repository.load_runtime_settings().await.unwrap();
+    assert_eq!(after.values.openai_websocket_pool, expected);
+    let snapshot = PgRuntimeSnapshotRepository::new(database.pool.clone())
+        .load_runtime_snapshot()
+        .await
+        .unwrap();
+    assert_eq!(*snapshot.settings.openai_websocket_pool(), expected);
+    assert!(after.config_revision > before.config_revision);
     database.close().await;
 }

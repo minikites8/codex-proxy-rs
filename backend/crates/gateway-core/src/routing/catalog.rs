@@ -12,6 +12,46 @@ use super::{
     ModelCapabilities, ModelPresentation, PublicModelId, PublicModelProfile, UpstreamModelId,
 };
 
+/// Provider 声明的推理档位目标及确认该分组成员关系的账号
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningModelVariant {
+    pub model: UpstreamModelId,
+    pub accounts: BTreeSet<ProviderAccountId>,
+}
+
+/// 上游账号的客户端发现声明，未声明时仍可按模型 ID 发现
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AgentModelListing {
+    #[default]
+    Unspecified,
+    Hidden,
+    Listed {
+        order: usize,
+        display_name: String,
+    },
+}
+
+/// 具体型号在单个账号目录中声明的展示和输出限制
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountModelMetadata {
+    pub agent_listing: AgentModelListing,
+    pub max_output_tokens: Option<u64>,
+}
+
+/// 可执行公开模型及当前账号范围内的目录来源，不应用客户端展示规则
+#[derive(Debug)]
+pub struct ExecutableModelMetadata<'a> {
+    pub model: PublicModelId,
+    pub sources: Vec<ModelMetadataSource<'a>>,
+}
+
+/// 来源只暴露目标型号与元数据，不暴露账号身份；未声明账号级元数据时为 None
+#[derive(Debug)]
+pub struct ModelMetadataSource<'a> {
+    pub target: &'a UpstreamModelId,
+    pub metadata: Option<&'a AccountModelMetadata>,
+}
+
 /// 扩展集合持有的直接模型别名；执行与元数据仍归属内置 Provider
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContributedModelAlias {
@@ -25,6 +65,7 @@ pub struct ContributedModelAlias {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContributedModel {
     pub owner: String,
+    pub protocol: String,
     pub id: PublicModelId,
     pub provider: ProviderKind,
     pub accounts: BTreeSet<ProviderAccountId>,
@@ -59,6 +100,16 @@ pub enum PublicModelDescriptor {
         payload: RawJsonPayload,
     },
     Adapted(PublicModelProfile),
+}
+
+impl PublicModelDescriptor {
+    #[must_use]
+    pub fn into_model(self) -> PublicModelId {
+        match self {
+            Self::Native { model, .. } => model,
+            Self::Adapted(profile) => profile.model,
+        }
+    }
 }
 
 impl ProviderModelContent {

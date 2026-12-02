@@ -40,6 +40,13 @@ use crate::upstream::{UpstreamSendState, UpstreamTransport};
 pub type EventStream =
     Pin<Box<dyn Stream<Item = Result<ProviderEvent, ProviderError>> + Send + 'static>>;
 
+/// 本地预热的客户端响应，不持有账号、上游响应 ID 或可续接的私有状态
+pub struct LocalWebSocketPrewarm {
+    pub response_id: String,
+    pub created: ProtocolWireEvent,
+    pub completed: ProtocolWireEvent,
+}
+
 /// Provider 选定单个 credential 后返回的调用事实
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCallMetadata {
@@ -239,9 +246,14 @@ pub trait NativeResponseTranslator: Send + 'static {
         &mut self,
         event: &crate::event::ProtocolWireEvent,
     ) -> Result<Vec<crate::event::ProtocolWireEvent>, ProviderError>;
+    /// 上游以 EOF 而非原生终态帧结束时，在终结事实交付前刷新协议终态
+    fn finish(&mut self) -> Result<Vec<crate::event::ProtocolWireEvent>, ProviderError> {
+        Ok(Vec::new())
+    }
 }
 
-const MAX_NATIVE_RESPONSE_EVENTS_PER_INPUT: usize = 64;
+/// 单个原生输入帧允许展开的 wire 事件数
+pub const MAX_NATIVE_RESPONSE_EVENTS_PER_INPUT: usize = 64;
 
 /// Metadata、canonical event stream 与 owned lease 的统一返回值
 ///
@@ -271,6 +283,8 @@ struct ProviderStreamAccountFeedback {
     provider_kind: ProviderKind,
     account_id: ProviderAccountId,
     failure_filter: fn(&ProviderError) -> bool,
+    upstream_model: Option<UpstreamModelId>,
+    request_recorded: bool,
     started_at: Option<Instant>,
     first_output_ms: Option<u64>,
     reported: bool,
@@ -285,7 +299,27 @@ impl ProviderStreamAccountFeedback {
         self.started_at.get_or_insert_with(Instant::now);
     }
 
+    fn record_request(&mut self) {
+        if self.request_recorded {
+            return;
+        }
+        if let (Some(model), Some(started_at)) = (&self.upstream_model, self.started_at) {
+            self.stats.record_request_at(
+                &self.provider_kind,
+                &self.account_id,
+                model.as_str(),
+                started_at,
+                Instant::now(),
+            );
+        }
+        self.request_recorded = true;
+    }
+
     fn observe(&mut self, event: &ProviderEvent) {
+        // 纯连接观测可能出现在未发送失败之前，不能单独证明请求已送达
+        if event.has_client_event() {
+            self.record_request();
+        }
         if self.first_output_ms.is_some()
             || !event.canonical_facts().iter().any(|event| {
                 matches!(
@@ -320,6 +354,9 @@ impl ProviderStreamAccountFeedback {
     }
 
     fn report_failure(&mut self, error: &ProviderError) {
+        if error.send_state() == UpstreamSendState::Sent {
+            self.record_request();
+        }
         if self.reported
             // `Ambiguous` 仍须关闭重放边界，但不能证明失败由账号造成；将它计入
             // 账号评分会把传输不确定性错误归因给账号
@@ -453,15 +490,19 @@ impl ProviderStream {
             return Ok(vec![event]);
         };
         let middleware_transformed = event.middleware_transformed();
-        let Some(wire) = event.wire_event() else {
+        let had_wire = event.wire_event().is_some();
+        let mut translated = if let Some(wire) = event.wire_event() {
+            if wire.protocol() != translator.source_protocol() {
+                return Err(native_response_protocol_error());
+            }
+            translator.translate(wire)?
+        } else if terminal {
+            translator.finish()?
+        } else {
             return Ok(vec![event]);
         };
-        if wire.protocol() != translator.source_protocol() {
-            return Err(native_response_protocol_error());
-        }
-        let mut translated = translator.translate(wire)?;
         if translated.len() > MAX_NATIVE_RESPONSE_EVENTS_PER_INPUT
-            || (terminal && translated.is_empty())
+            || (terminal && had_wire && translated.is_empty())
             || translated
                 .iter()
                 .any(|wire| wire.protocol() != translator.target_protocol())
@@ -507,6 +548,8 @@ impl ProviderStream {
             provider_kind: self.metadata.provider().clone(),
             account_id: self.metadata.provider_account_id().clone(),
             failure_filter,
+            upstream_model: self.metadata.upstream_model().cloned(),
+            request_recorded: false,
             started_at: None,
             first_output_ms: None,
             reported: false,
@@ -1169,6 +1212,15 @@ impl fmt::Debug for ProviderRequest {
 /// 新的 attempt 再次调用
 #[async_trait]
 pub trait Provider: Send + Sync {
+    /// 为没有原生预热能力的上游在本地应答；正常完成后由客户端在新连接上提交完整输入
+    fn local_websocket_prewarm(
+        &self,
+        _operation: &Operation,
+        _request_id: &crate::engine::ModelRequestId,
+    ) -> Option<LocalWebSocketPrewarm> {
+        None
+    }
+
     /// 声明可用于互联共享的直连认证方式，不执行网络查询
     fn is_direct_account(&self, _authentication_kind: &str) -> bool {
         false
@@ -1183,6 +1235,17 @@ pub trait Provider: Send + Sync {
         _settings: &crate::settings::SettingsValues,
     ) -> Option<UpstreamModelId> {
         None
+    }
+
+    /// 自动替换模型前校验必须跟随的会话账号是否在候选范围内
+    async fn allows_direct_model_scope(
+        &self,
+        _operation: &Operation,
+        _client_key: &ClientApiKeyId,
+        _scope: &crate::routing::FrozenAccountScope,
+        _policy: crate::account::AccountSelectionPolicy,
+    ) -> Result<bool, ProviderError> {
+        Ok(true)
     }
 
     /// Provider 解释自己的隐私规则，Core 仅冻结编译结果

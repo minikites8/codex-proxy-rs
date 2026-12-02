@@ -1,12 +1,21 @@
 //! 上游响应元数据提取辅助
 
-use std::fmt;
+use std::{fmt, time::SystemTime};
 
 use bytes::Bytes;
-use gateway_protocol::openai::events::{is_codex_quota_header_name, is_rate_limit_header_name};
+use gateway_protocol::openai::events::{
+    ParsedRateLimits, is_codex_quota_header_name, is_rate_limit_header_name,
+};
 use reqwest::header::{HeaderMap, SET_COOKIE};
 
 use super::diagnostics::CodexUpstreamDiagnostics;
+
+/// 额度事实与采集时间一起跨越流缓冲和持久化等待
+#[derive(Debug, Clone)]
+pub struct CodexRateLimitObservation {
+    pub rate_limits: ParsedRateLimits,
+    pub observed_at: SystemTime,
+}
 
 /// Codex Responses 上游响应元数据
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -143,6 +152,7 @@ fn filter_client_headers(
 }
 
 fn client_response_header_is_forwardable(name: &str, connection_options: &[String]) -> bool {
-    gateway_protocol::openai::response_header_is_forwardable(name, connection_options)
+    gateway_protocol::http::response_header_is_forwardable(name, connection_options)
+        && !gateway_protocol::openai::is_private_response_header(name)
         && !is_codex_quota_header_name(name.trim())
 }

@@ -6,11 +6,11 @@ import { AlertTriangle, RefreshCw, TicketCheck } from '@lucide/vue'
 
 import { computed, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useAccountResetCredits } from '../../composables/useAccountResetCredits'
 import AccountQuotaCredits from './Credits.vue'
 import QuotaActionButton from './QuotaActionButton.vue'
 import ResetCreditAutomation from './ResetCreditAutomation.vue'
 import UsageLimits from './UsageLimits.vue'
+import { useAccountResetCredits } from './useAccountResetCredits'
 
 const props = defineProps<{
   account: Account
@@ -53,7 +53,7 @@ const {
 
 const modalTitle = computed(() => {
   if (!confirmation.value)
-    return t('accounts.quotaReset.limitReset')
+    return t('accounts.quota.quotaManagement')
   return confirmation.value.ambiguous
     ? t('accounts.quotaReset.confirmLastReset')
     : t('accounts.quotaReset.confirmResetAmount')

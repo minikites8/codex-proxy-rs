@@ -86,11 +86,14 @@ pub struct ImageBillingView {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageListRecordView {
+    pub platform_icon: Option<String>,
     pub error_origin: &'static str,
     pub client_status_code: Option<u16>,
     pub upstream_status_code: Option<u16>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    pub upstream_error_message: Option<String>,
+    pub retry_after_ms: Option<u64>,
     pub error_kind: Option<String>,
     pub websocket_close_code: Option<u16>,
     pub continuation_unavailable_reason: Option<String>,
@@ -432,6 +435,7 @@ pub enum DashboardAccountMetric {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardAccountUsageView {
+    pub platform_icon: Option<String>,
     pub upstream: Option<crate::admin::accounts::AccountUpstreamInfoView>,
     pub id: String,
     pub provider: String,
@@ -872,8 +876,11 @@ pub struct UsageCacheView {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticItemView {
+    pub providers: Vec<String>,
+    pub platform_icon: Option<String>,
     pub key: String,
     pub name: String,
+    pub account_email: Option<String>,
     pub authentication_kind: Option<String>,
     pub account_plan_type: Option<String>,
     pub account_plan_type_display: Option<String>,

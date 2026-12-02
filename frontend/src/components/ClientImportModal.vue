@@ -1,18 +1,24 @@
 <script setup lang="ts">
-import { Github } from '@boxicons/vue'
+import type { ClientConfigProvider } from '@/components/api-key-config-modal/client'
 import { ZDialog, ZMenuItem } from '@codex-proxy/ui'
 import { AppWindow } from '@lucide/vue'
+import { shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { CLIENT_CONFIG_PROVIDERS } from '@/components/api-key-config-modal/client'
+import ProviderSelect from '@/components/ProviderSelect.vue'
+import { platformIcon } from '@/providers/platformIcons'
 
+const props = defineProps<{ provider?: ClientConfigProvider }>()
 const emit = defineEmits<{
-  select: []
-  afterLeave: []
+  select: [provider: ClientConfigProvider]
+  closed: []
 }>()
 const open = defineModel<boolean>({ default: false })
+const selectedProvider = shallowRef<ClientConfigProvider>('openai')
 const { t } = useI18n({ useScope: 'global' })
 
 function select() {
-  emit('select')
+  emit('select', props.provider ?? selectedProvider.value)
   open.value = false
 }
 </script>
@@ -23,9 +29,10 @@ function select() {
     :title="t('keys.configuration.importTo')"
     :description="t('keys.configuration.selectImportTool')"
     width="24rem"
-    @closed="emit('afterLeave')"
+    @closed="emit('closed')"
   >
     <div class="grid gap-2">
+      <ProviderSelect v-if="!provider" v-model="selectedProvider" :providers="CLIENT_CONFIG_PROVIDERS" :aria-label="t('keys.configuration.platform')" />
       <div
         class="flex items-center gap-1 rounded-z-sm pr-1 transition-colors hover:bg-z-bg-text-hover has-focus-visible:bg-z-bg-text-hover motion-reduce:transition-none"
       >
@@ -47,7 +54,7 @@ function select() {
           :aria-label="t('keys.configuration.viewOnGitHub', { name: 'CC Switch' })"
           class="inline-grid size-9 shrink-0 place-items-center rounded-z-sm text-z-text-tertiary outline-none transition-colors hover:text-z-text focus-visible:ring-2 focus-visible:ring-z-control-outline focus-visible:ring-inset motion-reduce:transition-none"
         >
-          <Github class="size-6" aria-hidden="true" />
+          <component :is="platformIcon('Github')" class="size-6" aria-hidden="true" />
         </a>
       </div>
     </div>

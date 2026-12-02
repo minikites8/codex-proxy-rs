@@ -305,6 +305,149 @@ fn request_observation_is_stable_across_candidate_order_and_respects_session_own
     }
 }
 
+struct DirectModelProvider {
+    parent: ProviderAccountId,
+}
+
+#[async_trait]
+impl Provider for DirectModelProvider {
+    fn name(&self) -> &'static str {
+        "openai"
+    }
+
+    fn catalog_generation(&self) -> ProviderCatalogGeneration {
+        ProviderCatalogGeneration::default()
+    }
+
+    async fn query_model_capabilities(
+        &self,
+    ) -> Result<Vec<ProviderModelCapabilities>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    fn direct_account_model(
+        &self,
+        _: &PublicModelId,
+        _: &Operation,
+        _: Option<&gateway_core::operation::ProviderSessionState>,
+        _: &gateway_core::settings::SettingsValues,
+    ) -> Option<UpstreamModelId> {
+        Some(UpstreamModelId::new("review").unwrap())
+    }
+
+    async fn allows_direct_model_scope(
+        &self,
+        _: &Operation,
+        _: &ClientApiKeyId,
+        scope: &FrozenAccountScope,
+        _: gateway_core::account::AccountSelectionPolicy,
+    ) -> Result<bool, ProviderError> {
+        Ok(scope.allows(&self.parent))
+    }
+
+    async fn execute(
+        self: Arc<Self>,
+        request: ProviderRequest,
+        _: AttemptContext,
+    ) -> Result<ProviderStream, ProviderError> {
+        let candidate = request.candidate();
+        assert!(candidate.account_scope().allows(&self.parent));
+        let model = candidate.upstream_model().unwrap();
+        let metadata = ProviderCallMetadata::new(
+            candidate.provider().clone(),
+            model.clone(),
+            self.parent.clone(),
+            UpstreamTransport::new("websocket").unwrap(),
+        );
+        let response = ResponseMeta::new("resp_direct_model", model.as_str());
+        Ok(ProviderStream::new(
+            metadata,
+            futures::stream::iter([
+                Ok(GatewayEvent::Started(response.clone()).into()),
+                Ok(GatewayEvent::Completed(response).into()),
+            ]),
+            (),
+        ))
+    }
+}
+
+#[test]
+fn direct_model_uses_the_original_route_when_the_parent_is_outside_its_scope() {
+    block_on(async {
+        let kind = ProviderKind::new("openai").unwrap();
+        let key = ProviderAccountId::new("acct_api_key").unwrap();
+        let oauth = ProviderAccountId::new("acct_oauth").unwrap();
+        let scope = FrozenAccountScope::new(
+            Arc::new(RuntimeAccountDirectory::new(
+                [
+                    (
+                        key.clone(),
+                        RuntimeAccount::new(kind.clone(), BTreeSet::new()),
+                    ),
+                    (
+                        oauth.clone(),
+                        RuntimeAccount::new(kind.clone(), BTreeSet::new())
+                            .with_direct_authentication_kind(Some("oauth".into())),
+                    ),
+                ]
+                .into(),
+            )),
+            ClientRoutingScope::all_accounts(),
+        );
+        let snapshot = RuntimeSnapshot::new(
+            ConfigRevision::new(1).unwrap(),
+            gateway_core::settings::SettingsValues::new(1, "smart", Default::default(), None, None),
+            vec![kind.clone()],
+            ["gpt-start", "review"]
+                .map(|model| {
+                    ProviderModel::new(
+                        kind.clone(),
+                        UpstreamModelId::new(model).unwrap(),
+                        ModelCapabilities::new([OperationKind::Generate].into(), None)
+                            .with_upstream_feature_validation(),
+                    )
+                })
+                .into(),
+            vec![ClientPolicy::new(
+                ClientApiKeyId::new("key_start_test").unwrap(),
+                PlaintextClientApiKey::new("sk_start_test").unwrap(),
+                Arc::new(scope),
+                true,
+                RateLimits::unlimited(),
+            )],
+        )
+        .unwrap();
+        let snapshots = RuntimeSnapshotHandle::new(snapshot);
+        for (parent, expected) in [(key, "gpt-start"), (oauth, "review")] {
+            let store = Arc::new(TrackingExecutionStore::default());
+            let service = DefaultExecutionService::new(
+                snapshots.clone(),
+                store.clone(),
+                ProviderRegistry::new([
+                    Arc::new(DirectModelProvider { parent }) as Arc<dyn Provider>
+                ])
+                .unwrap(),
+                Arc::new(Admissions::default()),
+                Arc::new(UnusedContinuation),
+                Arc::new(RecordingClientApiKeyUsage::default()),
+                Arc::new(crate::RecordingDiagnostics::default()),
+            );
+            let mut started = service
+                .start(request(&service, ClientTransport::WebSocket))
+                .await
+                .unwrap();
+            assert!(started.session.next_event().await.unwrap().is_some());
+            started.session.detach_finalize().await;
+            let attempts = store.attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(
+                attempts[0].upstream_model_id.as_ref().unwrap().as_str(),
+                expected
+            );
+        }
+    });
+}
+
 struct SessionObservationProvider(&'static str);
 
 #[async_trait]
@@ -2327,6 +2470,7 @@ impl Provider for PolicySelectingProvider {
             account,
             signals: AccountRuntimeSignals {
                 in_flight: 0,
+                recent_requests: 0,
                 last_started_at: None,
                 quota_reset_at: None,
                 quota_reset_windows: None,
@@ -3366,8 +3510,10 @@ fn account_probe_should_not_write_to_the_persistent_execution_store() {
 #[test]
 fn probe_failures_should_be_observable_without_a_model_request_row() {
     let store = Arc::new(TrackingExecutionStore::default());
-    let providers = ProviderRegistry::new([Arc::new(FailingProvider) as Arc<dyn Provider>])
-        .expect("provider registry");
+    let providers = ProviderRegistry::new([
+        Arc::new(FailingProvider { include_body: true }) as Arc<dyn Provider>
+    ])
+    .expect("provider registry");
     let service = DefaultExecutionService::new(
         RuntimeSnapshotHandle::new(probe_snapshot()),
         store.clone(),
@@ -3404,7 +3550,9 @@ fn probe_failures_should_be_observable_without_a_model_request_row() {
     );
     assert_eq!(
         upstream.body(),
-        &Bytes::from_static(br#"{"error":{"message":"source upstream failure"}}"#),
+        Some(&Bytes::from_static(
+            br#"{"error":{"message":"source upstream failure"}}"#
+        )),
     );
     assert!(!format!("{error:?}").contains("source upstream failure"));
     assert!(!store.touched.load(Ordering::SeqCst));
@@ -3501,13 +3649,53 @@ fn diagnostic_probe_uses_global_profile_without_data_plane_account_model_policy(
 }
 
 #[test]
+fn fixed_account_probe_reaches_the_provider_for_a_model_absent_from_its_public_catalog() {
+    use gateway_core::error::RoutingError;
+
+    let provider = ProviderKind::new("openai").unwrap();
+    let account = ProviderAccountId::new("acct_probe").unwrap();
+    let model = "unlisted-probe-model";
+    let snapshot = probe_snapshot();
+    let ordinary = snapshot.plan(
+        &PublicModelId::new(model).unwrap(),
+        &probe_operation(),
+        account_scope(&provider, account.as_str()),
+        &Default::default(),
+    );
+    assert!(matches!(ordinary, Err(RoutingError::ModelNotFound { .. })));
+
+    let service = DefaultExecutionService::new(
+        RuntimeSnapshotHandle::new(snapshot),
+        Arc::new(TrackingExecutionStore::default()),
+        ProviderRegistry::new([Arc::new(LocalFailingProvider) as Arc<dyn Provider>]).unwrap(),
+        Arc::new(UnusedAdmissions),
+        Arc::new(UnusedContinuation),
+        Arc::new(RecordingClientApiKeyUsage::default()),
+        Arc::new(crate::RecordingDiagnostics::default()),
+    );
+    let error = block_on(service.probe(
+        AccountProbeRequest {
+            target: AccountProbeTarget::ConnectionTest(account),
+            provider_kind: provider,
+            upstream_model: UpstreamModelId::new(model).unwrap(),
+            operation: probe_operation(),
+        },
+        None,
+    ))
+    .expect_err("the fixed provider reports its own connection failure");
+    assert_eq!(error.source(), AccountProbeErrorSource::Provider);
+}
+
+#[test]
 fn probe_observation_store_failure_preserves_the_provider_error() {
     let store = Arc::new(TrackingExecutionStore {
         fail_probe_observation: AtomicBool::new(true),
         ..TrackingExecutionStore::default()
     });
-    let providers = ProviderRegistry::new([Arc::new(FailingProvider) as Arc<dyn Provider>])
-        .expect("provider registry");
+    let providers = ProviderRegistry::new([Arc::new(FailingProvider {
+        include_body: false,
+    }) as Arc<dyn Provider>])
+    .expect("provider registry");
     let service = DefaultExecutionService::new(
         RuntimeSnapshotHandle::new(probe_snapshot()),
         store.clone(),
@@ -3534,9 +3722,15 @@ fn probe_observation_store_failure_preserves_the_provider_error() {
     assert_eq!(error.kind(), GatewayErrorKind::UpstreamUnavailable);
     assert!(!store.touched.load(Ordering::SeqCst));
     assert!(store.probe_failures().is_empty());
+    let upstream = error.upstream_response().unwrap();
+    assert_eq!(upstream.status(), 403);
+    assert!(upstream.body().is_none());
+    assert!(upstream.content_type().is_none());
 }
 
-struct FailingProvider;
+struct FailingProvider {
+    include_body: bool,
+}
 
 #[derive(Clone, Copy)]
 enum CatalogProvider {
@@ -3576,7 +3770,7 @@ impl Provider for CatalogProvider {
     > {
         assert!(scope.allows(&ProviderAccountId::new("acct_start").expect("account")));
         assert!(!scope.allows(&ProviderAccountId::new("acct_other").expect("account")));
-        assert_eq!((protocol, version), ("codex", "0.154.0"));
+        assert_eq!((protocol, version), ("openai", "0.154.0"));
         match self {
             Self::Unavailable => return Err(gateway_core::routing::ProviderCatalogUnavailable),
             Self::Empty => return Ok(Some(Vec::new())),
@@ -3654,6 +3848,7 @@ fn client_catalog_forwards_scope_maps_whole_objects_and_omits_unroutable_models(
         .into_iter()
         .map(|(id, account)| ContributedModel {
             owner: "catalog-plugin".into(),
+            protocol: "openai".into(),
             id: PublicModelId::new(id).unwrap(),
             provider: ProviderKind::new("openai").unwrap(),
             accounts: [ProviderAccountId::new(account).unwrap()].into(),
@@ -3697,7 +3892,7 @@ fn client_catalog_forwards_scope_maps_whole_objects_and_omits_unroutable_models(
             Arc::new(crate::RecordingDiagnostics::default()),
         );
         let client = service.authenticate("sk_start_test").expect("authenticate");
-        let result = block_on(service.client_model_catalog(&client, "codex", "0.154.0", None));
+        let result = block_on(service.client_model_catalog(&client, "openai", "0.154.0", None));
         if matches!(provider, CatalogProvider::Unavailable) {
             assert!(
                 result.is_err(),
@@ -3774,11 +3969,18 @@ fn client_catalog_prefers_scoped_profiles_in_provider_order() {
         });
         let contributions = [
             ("extra", "acct_start"),
+            ("messages-only", "acct_start"),
             ("z-last", "acct_other"),
             ("shared-model", "acct_start"),
         ]
         .map(|(id, account)| ContributedModel {
             owner: "catalog-plugin".into(),
+            protocol: if id == "messages-only" {
+                "anthropic"
+            } else {
+                "openai"
+            }
+            .into(),
             id: PublicModelId::new(id).unwrap(),
             provider: kind.clone(),
             accounts: [ProviderAccountId::new(account).unwrap()].into(),
@@ -3818,7 +4020,7 @@ fn client_catalog_prefers_scoped_profiles_in_provider_order() {
         );
         let client = service.authenticate("sk_start_test").unwrap();
         let models =
-            block_on(service.client_model_catalog(&client, "codex", "0.154.0", None)).unwrap();
+            block_on(service.client_model_catalog(&client, "openai", "0.154.0", None)).unwrap();
         let profiles = models
             .iter()
             .map(|entry| {
@@ -3866,6 +4068,13 @@ impl Provider for FailingProvider {
         _request: ProviderRequest,
         _context: AttemptContext,
     ) -> Result<ProviderStream, ProviderError> {
+        if !self.include_body {
+            return Err(ProviderError::new(
+                ProviderErrorKind::PermissionDenied,
+                UpstreamSendState::Sent,
+            )
+            .with_status(403));
+        }
         Err(
             ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::NotSent)
                 .with_client_visible_upstream_response(ClientVisibleUpstreamResponse::new(
@@ -4902,7 +5111,26 @@ fn queue_timeout_and_rpm_rejection_leave_no_new_admission() {
             .await
             .err()
             .unwrap();
-        assert_eq!(limited.kind(), GatewayErrorKind::RateLimited);
+        assert_eq!(limited.kind(), GatewayErrorKind::KeyRateLimited);
+        assert_eq!(admissions.granted.load(Ordering::SeqCst), 1);
+        drop(running);
+    });
+}
+
+#[test]
+fn disabled_key_queue_reports_the_concurrency_limit() {
+    block_on(async {
+        let (service, admissions) = queue_service(1, 0, Duration::from_secs(1));
+        let running = service
+            .start(request(&service, ClientTransport::HttpJson))
+            .await
+            .unwrap();
+        let rejected = service
+            .start(request(&service, ClientTransport::HttpJson))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejected.kind(), GatewayErrorKind::KeyConcurrencyLimited);
         assert_eq!(admissions.granted.load(Ordering::SeqCst), 1);
         drop(running);
     });
@@ -5087,14 +5315,12 @@ fn invalid_request_settings_leave_the_prepared_execution_unchanged() {
     let client = service.authenticate("sk_start_test").unwrap();
     let prepared = service.prepare_verified_execution(client).unwrap();
     let baseline = prepared.request_settings().execution_values().unwrap();
-    for field in [
-        "openai_oauth_guardian_review_model",
-        "openai_request_country",
-    ] {
-        let mut incomplete = serde_json::to_value(&baseline).unwrap();
-        incomplete["runtime"].as_object_mut().unwrap().remove(field);
-        assert!(serde_json::from_value::<ExecutionSettings>(incomplete).is_err());
-    }
+    let mut incomplete = serde_json::to_value(&baseline).unwrap();
+    incomplete["runtime"]
+        .as_object_mut()
+        .unwrap()
+        .remove("openai_request_settings");
+    assert!(serde_json::from_value::<ExecutionSettings>(incomplete).is_err());
     let mut invalid = serde_json::to_value(&baseline).unwrap();
     invalid["runtime"]["responses_max_decompressed_body_bytes"] = json!(0);
     invalid["fast_mode"] = json!("disabled");
@@ -5627,4 +5853,66 @@ fn cancelled_prepared_execution_records_rejection_without_admission_or_model_req
         assert_eq!(rejected[0].error.kind(), GatewayErrorKind::Cancelled);
         assert!(store.requests.lock().unwrap().is_empty());
     });
+}
+
+struct EofResponseTranslator {
+    protocol: &'static str,
+}
+
+impl NativeResponseTranslator for EofResponseTranslator {
+    fn source_protocol(&self) -> &str {
+        "native-test"
+    }
+    fn target_protocol(&self) -> &str {
+        "openai"
+    }
+    fn translate(
+        &mut self,
+        _: &ProtocolWireEvent,
+    ) -> Result<Vec<ProtocolWireEvent>, ProviderError> {
+        Ok(Vec::new())
+    }
+    fn finish(&mut self) -> Result<Vec<ProtocolWireEvent>, ProviderError> {
+        Ok(vec![
+            ProtocolWireEvent::json(
+                self.protocol,
+                None,
+                json!({"type":"response.output_item.done"}),
+            )
+            .unwrap(),
+            ProtocolWireEvent::json(self.protocol, None, json!({"type":"response.completed"}))
+                .unwrap(),
+        ])
+    }
+}
+
+#[test]
+fn eof_translation_preserves_terminal_facts_and_validates_output_protocol() {
+    for protocol in ["openai", "foreign"] {
+        let metadata = ProviderCallMetadata::new(
+            ProviderKind::new("fixture").unwrap(),
+            UpstreamModelId::new("model").unwrap(),
+            ProviderAccountId::new("acct_fixture").unwrap(),
+            UpstreamTransport::new("http").unwrap(),
+        );
+        let mut stream = ProviderStream::new(metadata, futures::stream::empty(), ())
+            .with_native_response_translator(EofResponseTranslator { protocol });
+        let result = stream.translate_native_response(
+            ProviderEvent::canonical(GatewayEvent::Completed(ResponseMeta::new(
+                "response", "model",
+            ))),
+            true,
+        );
+        if protocol == "foreign" {
+            assert!(result.is_err());
+            continue;
+        }
+        let events = result.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].canonical_facts().is_empty());
+        assert!(matches!(
+            events[1].canonical_facts(),
+            [GatewayEvent::Completed(_)]
+        ));
+    }
 }

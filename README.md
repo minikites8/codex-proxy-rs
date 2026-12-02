@@ -5,10 +5,10 @@
 
 # Codex Proxy RS
 
-面向 Codex 的自托管多账号 AI 网关
+多平台自托管多账号 AI 网关
 
 [![CI](https://github.com/zyycn/codex-proxy-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/zyycn/codex-proxy-rs/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/zyycn/codex-proxy-rs?display_name=tag&sort=semver&style=flat-square)](https://github.com/zyycn/codex-proxy-rs/releases)
+[![Release](https://img.shields.io/github/v/release/zyycn/codex-proxy-rs?display_name=tag&style=flat-square)](https://github.com/zyycn/codex-proxy-rs/releases)
 [![GHCR](https://img.shields.io/badge/GHCR-codex--proxy--rs-2496ED?logo=docker&logoColor=white&style=flat-square)](https://github.com/zyycn/codex-proxy-rs/pkgs/container/codex-proxy-rs)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg?style=flat-square)](LICENSE)
 
@@ -17,7 +17,7 @@
 </div>
 
 > [!NOTE]
-> 生成请求支持 [OpenAI Responses](docs/api.md#responses-请求与传输)、[Chat Completions](docs/api.md#chat-completions-请求) 和 [Anthropic Messages](docs/api.md#messages-请求) 三种协议
+> 支持 OpenAI（Codex）、xAI（Grok）、Google Antigravity 和 BPS（Excel OAuth）账号，以及兼容 OpenAI Responses 或 Anthropic Messages 的 API Key 服务，详见[账号接入](docs/api.md#账号能力导入与-oauth)
 
 ## 快速预览
 

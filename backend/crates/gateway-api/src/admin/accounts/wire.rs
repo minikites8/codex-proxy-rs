@@ -229,7 +229,7 @@ fn parse_provider(value: &str) -> Result<Option<ProviderKind>, WireValidationErr
 
 fn parse_sort_field(value: &str) -> Option<AccountSortField> {
     match value.trim() {
-        "email" => Some(AccountSortField::Email),
+        "name" => Some(AccountSortField::Name),
         "status" => Some(AccountSortField::Status),
         "planType" => Some(AccountSortField::PlanType),
         "usage" => Some(AccountSortField::Usage),
@@ -273,6 +273,7 @@ pub struct AccountSummaryView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
+    pub platform_icon: Option<String>,
     pub quota_settings: gateway_core::account::AccountQuotaSettings,
     pub auto_use_quota_credits: bool,
     pub upstream: Option<super::AccountUpstreamInfoView>,
@@ -327,6 +328,10 @@ pub struct AccountCapacityView {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountCapabilitiesView {
+    pub credential_refresh: bool,
+    pub reauthorize: bool,
+    pub credential_export: bool,
+    pub model_catalog_download: bool,
     pub quota_settings_supported: bool,
     pub quota_credits: bool,
     pub quota: bool,
@@ -341,6 +346,10 @@ pub struct AccountCapabilitiesView {
 impl From<gateway_admin::model::accounts::ProviderAccountCapabilities> for AccountCapabilitiesView {
     fn from(value: gateway_admin::model::accounts::ProviderAccountCapabilities) -> Self {
         Self {
+            credential_refresh: value.credential_refresh,
+            reauthorize: value.reauthorize,
+            credential_export: value.credential_export,
+            model_catalog_download: value.model_catalog_download,
             quota: value.quota,
             quota_refresh: value.quota_refresh,
             profile: value.profile,
@@ -455,6 +464,7 @@ pub struct AccountQuotaWindowView {
 pub enum AccountUsageWindowKind {
     General,
     Daily,
+    RecentWeek,
     Weekly,
     Monthly,
     Quota,

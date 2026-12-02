@@ -18,6 +18,7 @@ pub(super) async fn fixture() -> AdminTestFixture {
     let fixture = key_fixture().await;
     let now = Utc::now();
     *fixture.client_key.lock().unwrap() = Some(ClientKeyRecord {
+        validity: Default::default(),
         peer_sharing: Default::default(),
         request_profile_overrides: Default::default(),
         id: ClientApiKeyId::new("key-42").unwrap(),
@@ -100,8 +101,11 @@ pub(super) async fn fixture() -> AdminTestFixture {
 
 fn usage_record() -> UsageListRecord {
     UsageListRecord {
+        platform_icon: None,
         provider_account_upstream_peer: None,
         has_upstream_error: false,
+        upstream_error_message: Some("private-sentinel-upstream".into()),
+        retry_after_ms: Some(30_000),
         error_code: None,
         error_message: None,
         error_kind: None,

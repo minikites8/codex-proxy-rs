@@ -355,7 +355,7 @@ HTTP 总入口统一包裹原生路由，`dispatch_http` 复用同一路由与�
 
 `Load` 返回完整运行设置与 `config_revision`。`ReplaceRuntimeSettings::from(settings)` 保留该版本并构造更新命令；
 `Replace` 接收 `(MutationContext, ReplaceRuntimeSettings)`，通过已有校验、事务、审计和快照发布保存设置。
-每次写入都必须提供 `openai_oauth_guardian_review_model`、`openai_request_country` 和 `reset_credit_on_low_weekly_quota`。
+每次写入都必须提供 `openai_request_settings`、`openai_websocket_pool`、`reset_credit_on_low_weekly_quota` 和 `prompt_rewrite_rules`。清空提示词改写规则时提交空数组，范围与顺序见[提示词改写](../../../../../docs/api.md#提示词改写)。
 版本过期返回 `ServiceError { kind: "conflict", message }`。读取结果的普通改写不会持久化，也不会回滚已经提交的事务
 
 `accounts::GetResetCreditAutomation` 接收账号 ID，返回 `ResetCreditAutomationStatus`：开关、全局提前分钟数、
@@ -429,11 +429,13 @@ HTTP 中间件可调用 `call.upgrade(protocols, handler).await` 接管当前请
 #### 下游 WebSocket 消息
 
 `WebSocketCall` 提供连接 ID、握手完整 headers、`direction`、原始 `message`、单次 `next`、`sender` 和取消信号。
-文本、二进制、Ping、Pong 和 Close 均携带原始正文；消息类型不由宿主预先按第三方协议筛选。
+默认投递双向文本、二进制、Ping、Pong 和 Close 消息。
 `WebSocketPayload` 按需读取，透传不读取、不复制正文；插件需要完整内容时自行 `collect().await`。
 不再使用的句柄通过 `payload.close().await` 释放；读取到 EOF 或转交消息也会消费资源。
 取消一次读取等待后可继续读取；未完成的读取须先继续消费或关闭，直接转交该消息会报错，避免静默丢弃在途正文。
 单次调用最多保留 16 个未消费的消息正文，达到容量后需先消费或关闭已有句柄
+
+清单的 `websocketErrorCodes` 非空时，宿主只为原生 Responses 下行文本中 `type: "error"` 且 `error.code` 精确命中的消息调用该插件。匹配使用进入 WebSocket 中间件链时的客户端可见错误码，链内改写不会重新选择订阅。入站消息、普通输出、其他错误和插件接管的自定义协议会话均跳过该订阅，同一挂载的其他插件按各自声明执行
 
 `next.run(message)` 返回可继续修改的 `Option<WebSocketMessage>`；返回 `None` 丢弃当前消息。
 `sender.send(message).await` 是当前连接的直接写入能力，等待实际 transport 完成，不递归进入消息中间件。
@@ -497,6 +499,8 @@ let plugin = PluginBuilder::from_json(manifest_json)?
 attempt 中间件在此基线上继续改写，终端不再应用 Fast 策略。
 request 与 attempt 阶段通过 `append_header` 添加的请求头会进入上游请求，不适合存放插件内部标记或仅供下游读取的信息。
 OpenAI 与 xAI 的上游 headers 先由账号和画像生成，插件同名字段覆盖基线，同名多值按插件顺序保留；不存在按认证、Cookie 或会话名称划分的保护列表。
+xAI 明确换号时会在合并后清理 `traceparent`、`tracestate`、`sentry-trace`、`baggage`，避免将上一账号的追踪上下文带入新账号。
+CPR 中间件添加的 HTTP 扩展头在发往 Antigravity 时经过该 Provider 的过滤：账号身份、客户端画像和 HTTP 传输字段由网关生成，明确换号时清理已识别的追踪头，其余头保留多值字节，具体范围见 [AGY 请求合同](../../../../../docs/api.md#antigravity-客户端原生生成)。
 实际账号租约、凭据版本与计费归属仍记录真实选中事实，不随插件修改 header 名称而伪造
 
 request 阶段 `request.head.settings` 是本次调用的有效设置对象，包含 `runtime`、`fast_mode`、`client_limits` 和 `timeout_ms`。
@@ -513,20 +517,21 @@ Responses 终端重新解码插件正文时读取改写后的正文上限；atte
 更早的改写使用上述 HTTP 请求的 `settings`。`request.head.settings_sources` 使用相同的来源结构，`execution.input` 表示进入当前 Key 作用域时的有效值。
 原生 Responses WebSocket 每轮请求读取当前宿主快照，重新认证并解析 Key 策略，同时保留握手阶段的显式改写；已开始的执行保持自己的冻结值
 
-Chat Completions 在 request 与 attempt 挂载中使用规范化的 Responses 请求和响应正文，
-`request.head.endpoint` 仍为 `/v1/chat/completions`，`protocol` 仍为 `openai`。
-request 改写按 Responses 合同重新解码，响应先经过该合同的复核，再由 API 投影成 Chat 交给外层 HTTP 挂载。
-Chat 的下游流模式及 `include_usage` 由 API 持有，request 阶段不能切换已确定的下游流模式。
-同一边界的原样保留不要求 Chat 与 Responses 字节相同；需要读写 `messages` 或 `choices` 的插件应使用 HTTP 挂载，
-字段范围见 [Chat 合同](../../../../../docs/api.md#chat-completions-请求)
+Chat Completions 在 request 与 attempt 挂载中保留 Chat 正文，`request.head.endpoint` 为 `/v1/chat/completions`，
+`protocol` 为 `chat_completions`。request 改写按 Chat 合同重新解码，`messages` 不会在进入选路前变成 Responses `input`。
+Provider 选定账号后直接转换到实际目标，`outbound` 看到目标协议请求；回程直接产生 Chat JSON 或 chunks，再经过对应响应挂载与 API 交付校验。
+下游流模式由 API 入口固定，request 阶段不能切换已经确定的 HTTP 响应模式。
+同一挂载边界仍遵守原始字节保留规则；字段范围见 [Chat 合同](../../../../../docs/api.md#chat-completions-请求)
 
-Messages 入站的 `protocol` 为 `anthropic`，端点为 `/v1/messages`；计数使用 `/v1/messages/count_tokens` 与 `count_tokens` 操作
-同协议请求保留原生正文，Responses 与 Messages 之间的转换发生在所选上游的执行边界
+Messages 入站的 `protocol` 为 `anthropic`，端点为 `/v1/messages`；计数使用 `/v1/messages/count_tokens` 与 `count_tokens` 操作。
+原生请求只选择同协议账号，不调用内置 Chat 转换。插件自行承担转换与回译；宿主不保留旧 Chat 视图，不修复插件输出或补偿插件状态
 
 中间件可读取和改写完整请求、响应 headers、正文与响应帧，也不按字段名称过滤认证、Cookie、会话或连接头。
 该能力遵循[完整信任](manifest.md#完整信任)边界；类型、HTTP 格式、大小及资源生命周期仍需符合合同
 
-默认使用 `MiddlewareRequestBody::Preserve` 保持正文；`replace_body(Vec::new())` 明确清空。
+默认情况下，`request` 和 `attempt` 均接收完整正文。`omitBodyAt` 可选择这两个挂载中的任意已声明阶段。命中时，宿主保留正文并发送空的 RPC payload，插件看到 `request.head.body_omitted == true` 和空的 `request.body`。真实空正文在完整投递时的标志为 `false`。请求 ID、headers、实际账号、尝试序号等元数据按原阶段提供，响应仍可通过 `next` 读取
+
+默认使用 `MiddlewareRequestBody::Preserve` 将宿主保存的当前正文交给下一层。`replace_body(Vec::new())` 明确清空，包括本层省略正文的情况。
 Header 修改采用增量 remove/append，保留合法多值。`MiddlewareBody::map_frames` 复用会话的流控和唯一终态
 
 `response.metadata` 提供 Provider、实际模型、账号、上游请求 ID 和账号选择观测。
@@ -612,7 +617,7 @@ let plugin = PluginBuilder::from_json(include_bytes!("../plugin.json"))?
 `models` 的每条 `AdaptedModel { id, adapter_id, features, max_output_tokens, presentation }`
 声明一个受管适配器提供的公开模型，不要求内置 Provider 的原生目录存在同名条目
 
-- `adapter_id` 必须指向同实例已绑定的 `upstream_adapter`，Provider 与非空账号集合取自该适配器声明
+- `adapter_id` 必须指向同实例已绑定的 `upstream_adapter`，Provider、生成协议与非空账号集合取自该适配器声明
 - 适配器及 binding 的模型范围必须覆盖 `id`；带 Key／账号组条件的适配器不能贡献静态目录，不能丢弃这些条件扩大可见范围
 - `features` 使用 `RequestFeature`，仅为生成操作声明工具、图片输入、推理或 JSON Schema 支持；没有声明的能力不能借用同名原生模型的支持事实
 - `presentation` 是独立通用画像，字段见 `call::catalog::ModelPresentation`；省略的布尔能力为 false，未声明推理档位不补猜

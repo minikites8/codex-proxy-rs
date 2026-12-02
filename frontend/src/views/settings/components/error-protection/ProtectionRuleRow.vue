@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import type { ProtectionRule } from '@/api/modules/settings/protection'
+import type { ProtectionRule } from '@/api'
 import { ZIconButton, ZInput } from '@codex-proxy/ui'
 import { ChevronDown, Trash2 } from '@lucide/vue'
 import { computed, shallowRef, useId } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { protectionRuleError, protectionRuleNameError, protectionRuleSummary } from './form'
+import { protectionRuleError, protectionRuleNameError, protectionRuleSummary } from './policy'
 import ProtectionRuleEditor from './ProtectionRuleEditor.vue'
 
 const props = defineProps<{ rule: ProtectionRule, expanded: boolean, disabled: boolean, showErrors: boolean }>()
@@ -56,7 +56,7 @@ function updateName(name: string) {
           @update:model-value="updateName"
         />
         <span v-else class="truncate text-z-sm font-emphasis text-z-text">{{ rule.name || t('settings.errorProtection.unnamedRule') }}</span>
-        <span v-if="!expanded" class="truncate text-z-xs text-z-text-tertiary" :title="summary">{{ summary }}</span>
+        <span v-if="!expanded" class="truncate text-z-xs text-z-text-tertiary">{{ summary }}</span>
         <span v-if="error" :id="errorId" role="alert" class="text-z-sm text-z-error-text">{{ error }}</span>
       </div>
       <ZIconButton :disabled="disabled" :aria-label="t('settings.errorProtection.removeRule', { name: rule.name || t('settings.errorProtection.unnamedRule') })" @click="emit('remove')">

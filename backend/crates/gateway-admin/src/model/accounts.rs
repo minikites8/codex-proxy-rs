@@ -1,6 +1,9 @@
 //! 多 Provider 账号目录与连接测试的公共事实
 
-use std::{collections::BTreeMap, pin::Pin};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    pin::Pin,
+};
 
 use chrono::{DateTime, Utc};
 use futures::Stream;
@@ -21,6 +24,10 @@ pub use gateway_core::account::{
 /// 账号可用的管理操作
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderAccountCapabilities {
+    pub credential_refresh: bool,
+    pub reauthorize: bool,
+    pub credential_export: bool,
+    pub model_catalog_download: bool,
     pub quota_settings_supported: bool,
     pub quota_credits: bool,
     pub quota: bool,
@@ -35,6 +42,7 @@ pub struct ProviderAccountCapabilities {
 /// 导入时应用的账号设置；名称只覆盖单账号导入，其余设置统一应用
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountImportSettings {
+    pub platform_icon: Option<String>,
     pub name: Option<String>,
     pub notes: Option<String>,
     pub enabled: bool,
@@ -47,7 +55,7 @@ pub struct AccountImportSettings {
 /// 账号列表排序字段
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountSortField {
-    Email,
+    Name,
     Status,
     PlanType,
     Usage,
@@ -188,6 +196,8 @@ pub struct AccountUsage {
 /// `key` 只用于把聚合结果关联回调用方的窗口，不承载 Provider 私有语义
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountUsageWindowQuery {
+    /// 指定时只汇总这些上游模型的请求
+    pub models: Option<BTreeSet<String>>,
     pub account_id: String,
     pub key: String,
     pub range: TimeRange,
@@ -213,6 +223,7 @@ pub struct AccountPage {
 /// 同一状态快照下的账号事实与唯一状态投影
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountPageItem {
+    pub platform_icon: Option<String>,
     pub protection_rules: Vec<gateway_core::account::AccountProtectionMatch>,
     pub account: AccountRecord,
     pub projection: AccountStatusProjection,
@@ -231,6 +242,7 @@ pub struct AccountCapacity {
 /// 账号可编辑事实的一次性替换命令
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateAccount {
+    pub platform_icon: Option<String>,
     pub account_id: String,
     /// 缺省保留名称，空字符串清除名称并使用邮箱展示
     pub name: Option<String>,

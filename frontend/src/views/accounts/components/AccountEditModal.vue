@@ -1,20 +1,15 @@
 <script setup lang="ts">
-import type { FormRules } from '@codex-proxy/ui'
-import type { ApiKeyAccountForm } from '../utils/upstreamApiKey'
+import type { Account, AccountConnectionUpdate, AccountGroupRef, AccountModelAccess } from '@/api'
 
-import type { Account, AccountGroupRef, AccountModelAccess, BpsAccountOptions } from '@/api'
+import type { AccountConnectionForm } from '@/providers/accounts'
 
-import { ZButton, ZDialog, ZForm, ZFormItem, ZSegmented } from '@codex-proxy/ui'
-
-import { computed, useTemplateRef, watch } from 'vue'
+import { ZButton, ZDialog, ZForm } from '@codex-proxy/ui'
+import { computed, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
-import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
+import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
 import ProviderIconGroup from '@/components/ProviderIconGroup.vue'
-import { useAccountApiKeyFormRules } from '../composables/useAccountApiKeyFormRules'
+import { providerAccounts } from '@/providers/accounts'
 import { useAccountSettingsFormRules } from '../composables/useAccountSettingsFormRules'
-import { isOAuthTransportAccount, isOpenAiApiKeyAccount } from '../utils/upstreamApiKey'
-import AccountApiKeyFields from './AccountApiKeyFields.vue'
-import AccountBpsFields from './AccountBpsFields.vue'
 import AccountIdentityCell from './AccountIdentityCell.vue'
 import AccountSettingsFields from './AccountSettingsFields.vue'
 
@@ -23,26 +18,25 @@ const props = defineProps<{
   groups: AccountGroupRef[]
   groupsLoading: boolean
   saving: boolean
-  configurationReady: boolean
 }>()
 
 const emit = defineEmits<{
-  save: []
-  afterLeave: []
+  save: [connection?: AccountConnectionUpdate]
 }>()
 
 const { t } = useI18n({ useScope: 'global' })
 
 const open = defineModel<boolean>({ required: true })
-const apiKey = defineModel<ApiKeyAccountForm>('apiKey', { required: true })
-const oauthTransport = defineModel<ApiKeyAccountForm['transport']>('oauthTransport', { required: true })
-const bpsOptions = defineModel<BpsAccountOptions | undefined>('bpsOptions', { required: true })
-const transportOptions = [
-  { label: 'WS', value: 'prefer_websocket' },
-  { label: 'SSE', value: 'http' },
-]
+const connectionComponent = computed(() => {
+  const editor = providerAccounts(props.account?.provider)?.connectionEditor
+  return editor?.authenticationKinds.includes(props.account?.authenticationKind ?? '')
+    ? editor.component
+    : undefined
+})
+const connection = useTemplateRef<AccountConnectionForm>('connectionEditor')
 const notes = defineModel<string>('notes', { required: true })
 const name = defineModel<string>('name', { required: true })
+const platformIcon = defineModel<string | undefined>('platformIcon', { required: true })
 const enabled = defineModel<boolean>('enabled', { required: true })
 const concurrencyLimit = defineModel<string>('concurrencyLimit', { required: true })
 const modelAccess = defineModel<AccountModelAccess | undefined>('modelAccess', { required: true })
@@ -53,40 +47,33 @@ const selectedGroupIds = defineModel<string[]>('selectedGroupIds', { required: t
 const formRef = useTemplateRef<InstanceType<typeof ZForm>>('formElement')
 const form = computed(() => ({
   name: name.value,
-  apiKey: apiKey.value,
+  connection: connection.value?.formModel,
   concurrencyLimit: concurrencyLimit.value,
   weight: weight.value,
   modelAccess: modelAccess.value,
   proxyMode: proxyMode.value,
   proxyId: proxyId.value,
 }))
-const settingsRules = useAccountSettingsFormRules(() => form.value, {
+const rules = useAccountSettingsFormRules(() => form.value, {
   savedName: () => props.account?.name ?? '',
 })
-const apiKeyRules = useAccountApiKeyFormRules(true)
-const rules = computed<FormRules>(() => ({
-  ...settingsRules.value,
-  ...apiKeyRules.value,
-}))
-const saveDisabled = computed(() => !props.account || props.groupsLoading
-  || ((isOpenAiApiKeyAccount(props.account) || isOAuthTransportAccount(props.account)) && !props.configurationReady))
-
-watch(open, () => formRef.value?.clearValidate())
+const saveDisabled = computed(() => !props.account || props.groupsLoading || (!!connectionComponent.value && !connection.value?.canSave))
 
 async function requestSave() {
   if (props.saving || saveDisabled.value || !await formRef.value?.validate().catch(() => false))
     return
-  emit('save')
+  emit('save', connection.value?.change)
 }
 </script>
 
 <template>
   <ZDialog
     v-model="open"
+    destroy-on-close
     :title="t('accounts.editor.title')"
     width="52rem"
     :show-close="!saving" :close-on-click-modal="!saving" :close-on-press-escape="!saving"
-    @closed="emit('afterLeave')"
+    @open="formRef?.clearValidate()"
   >
     <ZForm v-if="account" ref="formElement" :model="form" :rules="rules" :validate-on-rule-change="false" scroll-to-error focus-on-error novalidate @submit="requestSave">
       <div
@@ -101,7 +88,7 @@ async function requestSave() {
         <div class="flex shrink-0 items-center gap-3">
           <AccountPlanBadge :upstream="account.upstream" :authentication-kind="account.authenticationKind" :plan-type="account.planType" :plan-type-display="account.planTypeDisplay" size="sm" />
           <ProviderIconGroup
-            :provider="account.provider"
+            :platform-icon="account.platformIcon" :provider="account.provider"
             :authentication-kind="account.authenticationKind"
           />
         </div>
@@ -110,6 +97,7 @@ async function requestSave() {
       <AccountSettingsFields
         v-model:name="name"
         v-model:notes="notes"
+        v-model:platform-icon="platformIcon"
         v-model:enabled="enabled"
         v-model:concurrency-limit="concurrencyLimit"
         v-model:weight="weight"
@@ -121,16 +109,23 @@ async function requestSave() {
         :groups-loading="groupsLoading"
         :disabled="saving"
         :show-scheduling="false"
+        :connection-shares-scheduling-row="!!connectionComponent && providerAccounts(account.provider)?.connectionEditor?.sharesSchedulingRow"
+        show-platform-icon
         :current-proxy-id="account.outboundProxyId"
         :endpoint="account.outboundProxyEndpoint"
         :account-id="account.id"
+        :provider="account.provider"
       >
-        <template #connection>
-          <AccountApiKeyFields v-if="isOpenAiApiKeyAccount(account)" v-model="apiKey" editing :disabled="saving || !configurationReady" />
-          <ZFormItem v-else-if="isOAuthTransportAccount(account)" :label="t('accounts.editor.transportLabel')">
-            <ZSegmented v-model="oauthTransport" class="w-40" :aria-label="t('accounts.editor.transportLabel')" :options="transportOptions" :disabled="saving || !configurationReady" />
-          </ZFormItem>
-          <AccountBpsFields v-if="account.provider === 'bps' && bpsOptions" v-model="bpsOptions" :disabled="saving || !configurationReady" />
+        <template v-if="connectionComponent" #connection>
+          <component
+            :is="connectionComponent"
+            :key="account.id"
+            ref="connectionEditor"
+            :account="account"
+            :open="open"
+            :disabled="saving"
+            v-bind="providerAccounts(account.provider)?.apiKeyFormProps"
+          />
         </template>
       </AccountSettingsFields>
     </ZForm>

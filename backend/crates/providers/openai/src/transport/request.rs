@@ -3,10 +3,10 @@
 use std::io;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gateway_core::{account::OpenAiRequestCountry, operation::GenerateRequest};
+use gateway_core::{operation::GenerateRequest, settings::OpenAiRequestCountry};
+use gateway_protocol::http::is_transport_managed_request_header;
 use gateway_protocol::openai::{
     OPENAI_PROTOCOL, WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY,
-    is_transport_managed_request_header,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use roxmltree::Document;
@@ -15,8 +15,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::compat::{is_non_codex_request_header, normalize_codex_request_body};
+use crate::profile::CodexRequestLocation;
 use crate::transport::headers::is_managed_identity_header;
-use crate::transport::profile::CodexRequestLocation;
 use crate::transport::protocol::responses::{
     CodexResponsesRequest, X_CODEX_TURN_STATE_CLIENT_METADATA_KEY,
 };

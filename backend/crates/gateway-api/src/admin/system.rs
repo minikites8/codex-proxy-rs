@@ -3,7 +3,7 @@
 //!
 //! 这里不依赖更新服务或进程控制；应用层通过窄端口提供系统操作事实
 
-use crate::auth::SessionState;
+use crate::SessionState;
 
 use std::convert::Infallible;
 
@@ -86,7 +86,7 @@ struct SystemVersionView {
     deployment_mode: String,
     deployment_mode_label: String,
     update_channel: String,
-    latest_version: String,
+    latest_version: Option<String>,
     has_update: bool,
     update_cached: bool,
     update_warning: Option<String>,
@@ -114,7 +114,7 @@ impl From<SystemVersion> for SystemVersionView {
 struct SystemUpdateDetailView {
     policy: SystemUpdatePolicy,
     current_version: String,
-    latest_version: String,
+    latest_version: Option<String>,
     has_update: bool,
     deployment_mode: String,
     deployment_mode_label: String,

@@ -1,15 +1,28 @@
 {
   "keys": {
+    "validity": {
+      "noExpiry": "長期有效",
+      "timeLimited": "限時有效",
+      "label": "密鑰有效期",
+      "startsAt": "生效時間",
+      "expiresAt": "到期時間",
+      "startDate": "開始日期",
+      "endDate": "結束日期",
+      "week": "7 天",
+      "month": "30 天",
+      "invalidRange": "到期時間須晚於生效時間",
+      "scheduled": "待生效",
+      "expired": "已到期"
+    },
     "configuration": {
-      "description": "保存或合併下方配置後重啓 Codex",
-      "platform": "配置平臺",
+      "platform": "平台",
       "toggleWebSocket": "切換 WebSocket 配置",
+      "fullApiKeyNotAvailable": "完整 API密鑰不可用",
+      "title": "使用密鑰",
       "importTo": "導入到",
       "selectImportTool": "選擇要導入的工具",
       "ccSwitchDescription": "管理和切換 AI 客戶端配置",
-      "viewOnGitHub": "在 GitHub 查看 {name}",
-      "fullApiKeyNotAvailable": "完整 API密鑰不可用",
-      "title": "使用密鑰"
+      "viewOnGitHub": "在 GitHub 查看 {name}"
     },
     "actions": {
       "editKey": "編輯密鑰",
@@ -43,11 +56,9 @@
       "model": "模型",
       "other": "其他 {count} 個模型",
       "unknownModel": "未記錄模型",
-      "knownCost": "僅含已知美元費用",
       "costShare": "費用佔比",
       "peakRequests": "單日最高請求數",
       "activeDays": "活躍天數",
-      "includesEstimate": "含本機估算",
       "empty": "此期間沒有用量記錄",
       "missing": "此指標暫無已知數值"
     },
@@ -69,7 +80,7 @@
       "dailyQuota": "日額度",
       "weeklyQuota": "周額度",
       "keyQuotaReset": "已重置密鑰額度",
-      "description": "清零所選週期的已用金額，下次使用時重新確定重置日期",
+      "description": "所選週期的已用金額歸零，新週期從現在開始",
       "targetKey": "目標密鑰",
       "resetScope": "重置範圍",
       "currentlyUsed": "當前已用",
@@ -93,9 +104,9 @@
     "editor": {
       "description": "配置密鑰信息、分組與使用限制",
       "namePlaceholder": "例如：生產環境",
-      "labelOptional": "標籤（可選）",
+      "label": "標籤",
       "forExampleBackendService": "例如：後端服務",
-      "customKeyOptional": "自定義 API密鑰（可選）",
+      "customKey": "自定義 API 密鑰",
       "keyPlaceholder": "留空自動生成",
       "upstreamIdentity": "上游身份",
       "dailyLimit": "日限額",

@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import type { CodexPrivacyPolicy, PrivacySample } from '@/api/modules/settings/privacy'
+import type { CodexPrivacyPolicy, PrivacySample } from '@/api'
 
 import { ZButton, ZDialog, ZFormItem, ZTextarea } from '@codex-proxy/ui'
 import { computed, shallowRef, watch } from 'vue'
 import { I18nT, useI18n } from 'vue-i18n'
-import { usePrivacyPreview } from '../../composables/usePrivacyPreview'
 import { exampleRequest } from './presets'
+import { usePrivacyPreview } from './usePrivacyPreview'
 
 const props = defineProps<{ policy: CodexPrivacyPolicy }>()
 
@@ -19,13 +19,12 @@ const { loading, result } = preview
 const output = computed(() => result.value
   ? JSON.stringify({ body: result.value.body, headers: result.value.headers, turnMetadata: result.value.turnMetadata }, null, 2)
   : '')
-watch(open, (value) => {
-  preview.invalidate()
+function resetPreview(value: string) {
   sample.value = value
-    ? JSON.stringify(exampleRequest(), null, 2)
-    : ''
   localError.value = ''
-})
+  preview.invalidate()
+}
+
 watch([
   sample,
   () => props.policy,
@@ -41,7 +40,15 @@ async function test() {
 </script>
 
 <template>
-  <ZDialog v-model="open" :title="t('settings.privacy.preview.testRules')" :description="t('settings.privacy.preview.description')" width="48rem">
+  <ZDialog
+    v-model="open"
+    :title="t('settings.privacy.preview.testRules')"
+    :description="t('settings.privacy.preview.description')"
+    width="48rem"
+    @open="resetPreview(JSON.stringify(exampleRequest(), null, 2))"
+    @close="preview.cancel"
+    @closed="resetPreview('')"
+  >
     <div class="grid gap-3">
       <div class="grid min-w-0 gap-3 sm:grid-cols-2">
         <ZFormItem :label="t('settings.privacy.preview.requestSample')">
@@ -53,7 +60,7 @@ async function test() {
       </div>
       <ol v-if="result" class="m-0 grid list-none gap-1.5 p-0" :aria-label="t('settings.privacy.preview.ruleExecutionResults')">
         <li v-for="outcome in result.outcomes" :key="outcome.ruleId" class="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 rounded-z bg-z-fill-quaternary px-3 py-2.5 text-z-sm">
-          <span class="truncate font-medium" :title="policy.rules.find(rule => rule.id === outcome.ruleId)?.name">{{ policy.rules.find(rule => rule.id === outcome.ruleId)?.name }}</span>
+          <span class="truncate font-medium">{{ policy.rules.find(rule => rule.id === outcome.ruleId)?.name }}</span>
           <span v-if="outcome.status === 'disabled'" class="text-z-xs text-z-text-tertiary">{{ t('settings.privacy.preview.notEnabled') }}</span>
           <span v-else-if="outcome.status === 'skipped'" class="text-z-xs text-z-warning-text">{{ t('settings.privacy.preview.skipped') }}</span>
           <I18nT v-else keypath="settings.privacy.rules.matches" tag="span" scope="global" class="whitespace-nowrap text-z-xs text-z-text-secondary">

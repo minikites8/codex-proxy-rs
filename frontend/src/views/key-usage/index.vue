@@ -2,9 +2,9 @@
 import { ZCard, ZInput, ZScrollbar } from '@codex-proxy/ui'
 import { Search } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
-import ApiKeyConfigModal from '@/components/ApiKeyConfigModal.vue'
-import RequestHealthTimelineCard from '@/components/usage/RequestHealthTimelineCard.vue'
-import KeyUsageBudget from './components/KeyUsageBudget.vue'
+import ApiKeyConfigModal from '@/components/api-key-config-modal/index.vue'
+import KeyUsageBudget from '@/components/KeyUsageBudget.vue'
+import RequestHealthTimelineCard from '@/components/request-health-timeline-card/index.vue'
 import KeyUsageHeader from './components/KeyUsageHeader.vue'
 import KeyUsageRecords from './components/KeyUsageRecords.vue'
 import KeyUsageSkeleton from './components/KeyUsageSkeleton.vue'
@@ -17,7 +17,7 @@ const { t } = useI18n({ useScope: 'global' })
 
 const { period, model, kind, refreshInterval, overview, overviewLoading, refreshing, records, refresh, changePageSize, changePage } = useKeyUsage()
 const { items, currentPage, pageSize, total, loading: recordsLoading } = records
-const { showConfig, configKey, configuring, apiBaseUrl, openConfig, copyConfig } = useKeyConfig()
+const { showConfig, configKey, configuring, openConfig, copyConfig } = useKeyConfig()
 </script>
 
 <template>
@@ -49,6 +49,6 @@ const { showConfig, configKey, configuring, apiBaseUrl, openConfig, copyConfig }
         <KeyUsageRecords v-model:kind="kind" :rows="items" :pagination="{ currentPage, pageSize, total }" :loading="recordsLoading" @page-change="changePage" @page-size-change="changePageSize" />
       </div>
     </ZScrollbar>
-    <ApiKeyConfigModal v-model="showConfig" :title="t('usage.header.keyConfiguration')" :api-key="configKey" :api-base-url="apiBaseUrl" @copy="copyConfig" @after-leave="configKey = null" />
+    <ApiKeyConfigModal v-model="showConfig" :title="t('usage.header.keyConfiguration')" :api-key="configKey" @copy="copyConfig" @closed="configKey = null" />
   </main>
 </template>

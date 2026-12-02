@@ -1,18 +1,15 @@
-import type { ApiKeyAccountForm } from './upstreamApiKey'
 import type { AccountModelAccess } from '@/api'
-import { t } from '@/i18n'
+import type { AccountImportMode } from '@/providers/accounts'
 import { accountSchedulingValues } from './schedulingForm'
-import { emptyApiKeyAccountForm } from './upstreamApiKey'
 
 export type AccountCreateSource = { kind: 'bundle' } | { kind: 'provider', id: string }
-export type AccountImportMode = 'oauth' | 'api_key' | 'access_token' | 'refresh_token' | 'json'
 type AccountImportInputMode = 'access_token' | 'refresh_token' | 'json'
 
 export interface AccountCreateForm {
   name: string
   source: AccountCreateSource | null
-  apiKey: ApiKeyAccountForm
   notes: string
+  platformIcon?: string
   enabled: boolean
   concurrencyLimit: string
   weight: string
@@ -29,7 +26,6 @@ export function emptyAccountCreateForm(): AccountCreateForm {
   return {
     name: '',
     source: null,
-    apiKey: emptyApiKeyAccountForm(),
     notes: '',
     enabled: true,
     concurrencyLimit: '',
@@ -73,33 +69,6 @@ export function accountImportSettings(form: AccountCreateForm) {
       ...new Set(form.groupIds),
     ],
     notes: form.notes.trim() || undefined,
+    platformIcon: form.platformIcon,
   }
-}
-
-export function accountImportModes(provider: string | undefined) {
-  if (provider === 'openai') {
-    return [
-      { label: 'OAuth', value: 'oauth' as const },
-      {
-        label: t('common.fields.apiKey'),
-        value: 'api_key' as const,
-      },
-      { label: 'AT', value: 'access_token' as const },
-      { label: 'RT', value: 'refresh_token' as const },
-      {
-        label: t('accounts.onboarding.accountFile'),
-        value: 'json' as const,
-      },
-    ]
-  }
-  if (provider === 'xai' || provider === 'bps') {
-    return [
-      { label: 'OAuth', value: 'oauth' as const },
-      {
-        label: t('accounts.onboarding.accountFile'),
-        value: 'json' as const,
-      },
-    ]
-  }
-  return []
 }

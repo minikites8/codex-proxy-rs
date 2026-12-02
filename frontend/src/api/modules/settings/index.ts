@@ -1,13 +1,14 @@
 import type { RequestOptions } from '../../request'
 import type { RequestLocation, RequestLocationDetection } from '../../types/location'
+import type { ProviderRequestProfiles, ProviderRequestProfileUpdates } from '../../types/request-profile'
 import type { CodexPrivacyPolicy } from './privacy'
-import type { ProviderRequestProfiles, ProviderRequestProfileUpdates } from './profiles'
 import type { AccountErrorProtection } from './protection'
 import request from '../../request'
 
 export * from './backups'
 export * from './pricing'
 export * from './privacy'
+export * from './profiles'
 export * from './protection'
 export * from './system'
 
@@ -43,7 +44,38 @@ export type OpenAiRequestCountry
   = | { mode: 'default' | 'passthrough' | 'follow_location' }
     | { mode: 'custom', country: string }
 
+export interface OpenAiWebSocketPoolSettings {
+  maxAgeMs: number
+  maxConnecting: number
+  fastPathBudgetMs: number
+  idleTimeoutMs: number
+  streamIdleTimeoutMs: number
+}
+
+export interface PromptRewriteRule {
+  name: string
+  providers: string[]
+  matchMode: 'prefix' | 'regex'
+  pattern: string
+  replacement: string
+}
+
+export interface PromptRewritePreviewResult {
+  matched: boolean
+  output: string
+}
+
+export function previewPromptRewrite(rule: PromptRewriteRule, text: string, options: RequestOptions = {}) {
+  return request<PromptRewritePreviewResult>({
+    url: '/api/admin/settings/prompt-rewrite/preview',
+    method: 'POST',
+    data: { rule, text },
+    ...options,
+  })
+}
+
 export interface RuntimeSettings {
+  openaiWebsocketPool: OpenAiWebSocketPoolSettings
   configRevision: number
   smartScheduling: SmartSchedulingConfig
   smartSchedulingDefaults: SmartSchedulingConfig
@@ -52,18 +84,22 @@ export interface RuntimeSettings {
   providerRequestProfiles: ProviderRequestProfiles
 
   codexPrivacyPolicy: CodexPrivacyPolicy
-  openaiRequestCountry: OpenAiRequestCountry
+  openaiRequestSettings: {
+    requestCountry: OpenAiRequestCountry
+    oauthGuardianReviewModel: boolean
+    residency: string | null
+    accountRoutingOverride: string | null
+  }
   requestLocationEnabled: boolean
   requestLocation: RequestLocation
-  openaiOauthGuardianReviewModel: boolean
   modelMappings: Record<string, string>
   refreshMarginSeconds: number
   refreshConcurrency: number
   maxConcurrentPerAccount: number
   openaiGuardianReservedConcurrency: number
-  openaiAccountAffinity: AccountAffinity
+  accountAffinity: AccountAffinity
   maxAccountRotations: number
-  openaiSessionAffinityTtlHours: number
+  sessionAffinityTtlHours: number
   maxWaitingPerKey: number
   maxWaitingPerAccount: number
   keyQueueTimeoutSeconds: number
@@ -77,6 +113,7 @@ export interface RuntimeSettings {
   usageRetentionDays: number
   opsEventRetentionDays: number
   auditRetentionDays: number
+  promptRewriteRules: PromptRewriteRule[]
   accountErrorProtection: AccountErrorProtection
   accountWarmupEnabled: boolean
   accountWarmupCron: string

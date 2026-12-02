@@ -84,6 +84,7 @@ async fn old_weekly_quota_should_outweigh_one_in_flight_title_request() {
             inherited_concurrency: None,
             signals: AccountRuntimeSignals {
                 in_flight: u32::from(account.id().as_str() == "acct_74"),
+                recent_requests: 0,
                 last_started_at: None,
                 quota_reset_at: None,
                 quota_reset_windows: None,
@@ -242,7 +243,10 @@ async fn fresh_reset_observation_should_clear_previous_scheduling_signals() {
     ];
     assert!(
         service
-            .synchronize_passive_headers(&account, &headers)
+            .synchronize_passive_rate_limits(
+                &account,
+                &crate::support::quota_header_observations(&headers, SystemTime::now())
+            )
             .await
             .expect("reset observation")
     );
@@ -302,6 +306,7 @@ async fn weekly_window_prefers_the_first_weekly_reset_independently_of_short_res
             inherited_concurrency: None,
             signals: AccountRuntimeSignals {
                 in_flight: 0,
+                recent_requests: 0,
                 last_started_at: None,
                 quota_reset_at: None,
                 quota_reset_windows: None,

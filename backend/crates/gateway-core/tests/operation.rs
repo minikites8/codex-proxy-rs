@@ -16,6 +16,27 @@ fn generate(body: Value) -> GenerateRequest {
     )
 }
 
+#[test]
+fn raw_generate_body_tracks_the_document_used_for_permissions_after_middleware() {
+    let original = Bytes::from_static(br#"{ "tools": [], "contents": [] }"#);
+    let payload = ProtocolPayload::from_json_bytes("genai", original.clone()).unwrap();
+    let request = Operation::Generate(GenerateRequest::from_protocol_payload(payload));
+    let request = request.replace_protocol_wire(None, Map::new()).unwrap();
+    assert_eq!(request.middleware_body().unwrap(), original);
+
+    let replaced = Bytes::from_static(br#"{ "tools": [{"functionDeclarations":[{"name":"f"}]}] }"#);
+    let request = request
+        .replace_protocol_wire(Some(replaced.clone()), Map::new())
+        .unwrap();
+    assert!(
+        request
+            .capability_requirements()
+            .features()
+            .contains(&Feature::Tools)
+    );
+    assert_eq!(request.middleware_body().unwrap(), replaced);
+}
+
 fn image(kind: ImageRequestKind, body: Value) -> ImageRequest {
     ImageRequest::from_raw_json(
         kind,
@@ -377,4 +398,69 @@ fn image_request_should_preserve_generation_and_edit_payloads_opaque() {
         edit_body
     );
     assert!(!format!("{edit:?}").contains("data:image/png"));
+}
+
+#[test]
+fn chat_source_survives_the_one_authorized_wire_translation() {
+    let original = serde_json::json!({"model":"shared", "messages":[{"role":"user","content":"hello"}], "max_completion_tokens":1024});
+    let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+        ProtocolPayload::json_object(
+            gateway_protocol::chat_completions::CHAT_PROTOCOL,
+            original.as_object().unwrap().clone(),
+        )
+        .unwrap(),
+    ));
+    let requirements = operation.capability_requirements();
+    let translated = operation.translate_protocol_wire("anthropic", Bytes::from_static(br#"{"model":"shared","messages":[{"role":"user","content":"hello"}],"max_tokens":1024}"#)).unwrap();
+    let Operation::Generate(generate) = &translated else {
+        unreachable!()
+    };
+    assert_eq!(
+        generate.source_protocol(),
+        gateway_protocol::chat_completions::CHAT_PROTOCOL
+    );
+    assert_eq!(generate.protocol_payload().protocol(), "anthropic");
+    assert_eq!(translated.capability_requirements(), requirements);
+    let replaced = translated
+        .replace_protocol_wire(None, serde_json::Map::new())
+        .unwrap();
+    let Operation::Generate(generate) = &replaced else {
+        unreachable!()
+    };
+    assert_eq!(
+        generate.source_protocol(),
+        gateway_protocol::chat_completions::CHAT_PROTOCOL
+    );
+    assert!(
+        replaced
+            .translate_protocol_wire("genai", Bytes::from_static(b"{}"))
+            .is_err()
+    );
+}
+
+#[test]
+fn unmatched_prompt_prefixes_do_not_allocate_for_large_histories() {
+    use gateway_core::{identity::ProviderKind, settings::prompt_rewrite::CompiledPromptRewrite};
+    use gateway_protocol::prompt_rewrite::plan;
+    let body = serde_json::json!({"instructions": "Custom instructions", "input": "x".repeat(1024 * 1024)});
+    let body = body.as_object().unwrap();
+    let rules = CompiledPromptRewrite::new(
+        serde_json::from_value(json!([{
+            "name":"客户端身份", "matchMode":"prefix", "pattern":"Unknown", "replacement":"Changed"
+        }]))
+        .unwrap(),
+    )
+    .unwrap()
+    .for_provider(&ProviderKind::new("openai").unwrap())
+    .unwrap();
+    let stats = allocation_counter::measure(|| {
+        for _ in 0..1000 {
+            assert!(
+                plan("openai", std::hint::black_box(body), |text| rules
+                    .replace_prefix(text))
+                .is_none()
+            );
+        }
+    });
+    assert_eq!(stats.count_total, 0);
 }

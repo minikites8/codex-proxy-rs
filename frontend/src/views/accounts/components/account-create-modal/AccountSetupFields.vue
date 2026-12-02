@@ -4,6 +4,7 @@ import type { AccountCreateForm } from '../../utils/accountCreate'
 import type { AccountGroupRef } from '@/api'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { accountCreateProvider } from '../../utils/accountCreate'
 import AccountSettingsFields from '../AccountSettingsFields.vue'
 import AccountProviderChooser from './AccountProviderChooser.vue'
 
@@ -38,6 +39,7 @@ const name = computed({
     <AccountSettingsFields
       v-model:name="name"
       v-model:notes="form.notes"
+      v-model:platform-icon="form.platformIcon"
       v-model:enabled="form.enabled"
       v-model:concurrency-limit="form.concurrencyLimit"
       v-model:weight="form.weight"
@@ -46,13 +48,15 @@ const name = computed({
       v-model:proxy-mode="form.proxyMode"
       v-model:proxy-id="form.proxyId"
       preserve-model-access
+      show-platform-icon
 
       :groups="groups"
+      :provider="accountCreateProvider(form)"
       :groups-loading="groupsLoading"
       :preserve-proxy="false"
       :disabled="disabled"
       :name-placeholder="t('accounts.onboarding.namePlaceholder')"
-      :notes-placeholder="t('accounts.onboarding.maximumWordsOptional')"
+      :notes-placeholder="t('accounts.onboarding.notesPlaceholder')"
     />
   </div>
 </template>

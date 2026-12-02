@@ -2,8 +2,8 @@
 import type { UsageRecordDetail } from '@/api'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { usageErrorOrigin, usageErrorTitle } from '@/components/usage/shared/errors'
-import { usageTransportType } from '@/components/usage/shared/presenter'
+import { usageErrorMessage, usageErrorOrigin, usageErrorTitle } from '@/components/usage-records-table/errors'
+import { usageTransportType } from '@/components/usage-records-table/presenter'
 import { formatDuration } from '@/utils/format'
 import UsageDetailFieldGrid from './UsageDetailFieldGrid.vue'
 import UsageStatusCodeBadge from './UsageStatusCodeBadge.vue'
@@ -12,15 +12,7 @@ const props = defineProps<{ record: UsageRecordDetail }>()
 const { t } = useI18n({ useScope: 'global' })
 const origin = computed(() => usageErrorOrigin(props.record))
 const title = computed(() => usageErrorTitle(props.record))
-const errorMessage = computed(() => {
-  const upstream = props.record.upstreamError
-  if (upstream?.message || upstream?.closeReason)
-    return upstream.message || upstream.closeReason
-  const message = props.record.message.trim()
-  return message && message !== props.record.logicalOutcome
-    ? message.replace(/^OpenAI upstream failure: /, '')
-    : t('usage.error.noDetails')
-})
+const errorMessage = computed(() => usageErrorMessage(props.record, props.record.message, props.record.upstreamError?.message || props.record.upstreamError?.closeReason))
 const errorItems = computed(() => [
   { label: 'Code', value: props.record.upstreamError?.code ?? props.record.errorCode },
   { label: 'Type', value: props.record.upstreamError?.errorType },
@@ -86,7 +78,7 @@ const clientSseStarted = computed(() => props.record.clientTransport === 'http_s
     <div class="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3.5 text-z-sm text-z-text-secondary">
       <span class="font-bold">{{ t('usage.error.clientResult') }}</span>
       <span>{{ usageTransportType(record.clientTransport) }}</span>
-      <span v-if="record.clientStatusCode != null" class="inline-flex items-center gap-2" :title="t('usage.error.clientStatusCode')">
+      <span v-if="record.clientStatusCode != null" class="inline-flex items-center gap-2">
         <span v-if="record.clientTransport === 'websocket'">{{ t('usage.error.wsStatus') }}</span>
         <span v-else-if="record.clientTransport === 'http_sse'">HTTP</span>
         <UsageStatusCodeBadge :status-code="record.clientStatusCode" />

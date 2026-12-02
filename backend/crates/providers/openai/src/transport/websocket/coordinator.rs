@@ -14,6 +14,7 @@ use super::{
     breaker::{
         WebSocketOriginBreaker, WebSocketOriginBreakerDecision, WebSocketOriginBreakerPermit,
     },
+    continuation::WebSocketContinuationState,
     error::CodexWebSocketExchangeError,
     exchange::{
         CodexWebSocketStreamingExchange, WebSocketStreamPoolReturn, stream_websocket_response,
@@ -25,12 +26,12 @@ use super::{
     },
     pool::{
         self, CodexWebSocketPool, CodexWebSocketPoolKey, PooledWebSocketConnection,
-        WebSocketContinuationState, WebSocketPoolAcquire, WebSocketPoolBypassReason,
-        WebSocketPoolConnectLease, WebSocketPoolConnectOutcome, WebSocketPoolDecision,
-        WebSocketPoolLease,
+        WebSocketPoolAcquire, WebSocketPoolBypassReason, WebSocketPoolConnectLease,
+        WebSocketPoolConnectOutcome, WebSocketPoolDecision, WebSocketPoolLease,
     },
     pump::{PumpLogContext, PumpedWebSocket, transport_metric_reason},
 };
+use crate::transport::protocol::responses::CodexResponsesRequest;
 
 /// WebSocket 快路径的控制流结果；预算未命中不代表连接失败
 pub(crate) enum WebSocketFastPath<T> {
@@ -90,6 +91,16 @@ impl PoolBinding {
 }
 
 impl PreparedWebSocket {
+    /// 只有获得物理连接的独占租约后，才能使用其上一轮前缀
+    pub(crate) fn prepare_http_history(&mut self, request: Option<&mut CodexResponsesRequest>) {
+        let previous = std::mem::take(&mut self.connection.continuation);
+        if let Some(request) = request
+            && matches!(self.binding, PoolBinding::Pooled { .. })
+        {
+            self.connection.continuation = previous.begin_http_request(request);
+        }
+    }
+
     pub(crate) fn max_message_bytes(&self) -> Option<usize> {
         self.connection.metadata.max_message_bytes
     }
@@ -510,6 +521,7 @@ async fn connect_websocket_connection(
             metadata: websocket_connection_metadata(&response, connection),
             continuation: WebSocketContinuationState::default(),
             created_at: tokio::time::Instant::now(),
+            lifetime: pool::CodexWebSocketPoolConfig::default().into(),
             initial_search_declared: None,
         },
         started_at.elapsed(),
@@ -588,7 +600,7 @@ fn bypass_unavailable_error(reason: WebSocketPoolBypassReason) -> CodexWebSocket
         WebSocketPoolBypassReason::Busy => {
             continuation_unavailable(PreviousResponseUnavailableReason::ConnectionBusy)
         }
-        WebSocketPoolBypassReason::Disabled | WebSocketPoolBypassReason::Cap => {
+        WebSocketPoolBypassReason::Closed | WebSocketPoolBypassReason::Cap => {
             continuation_unavailable(PreviousResponseUnavailableReason::PoolUnavailable)
         }
         WebSocketPoolBypassReason::ContinuationNotFound => {
@@ -608,6 +620,7 @@ fn continuation_unavailable(
 
 pub(crate) async fn execute_prepared_response_create_request_stream(
     request: &CodexWebSocketRequest,
+    generate: bool,
     prepared: PreparedWebSocket,
     response_control: Option<gateway_core::engine::response_control::ResponseControl>,
     trace: gateway_core::diagnostics::TraceContext,
@@ -624,6 +637,7 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
         metadata,
         continuation,
         created_at,
+        lifetime,
         initial_search_declared,
     } = connection;
     trace.record("upstream.connection", serde_json::json!({
@@ -681,7 +695,9 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
     let connection_local_available = lease.is_some() && !websocket.is_closed();
     let pool_return = lease.map(|lease| WebSocketStreamPoolReturn {
         lease,
+        reused,
         created_at,
+        lifetime,
         continuation,
         initial_search_declared: initial_search_declared
             .unwrap_or(request.opening.codex_search_declared.unwrap_or(false)),
@@ -690,7 +706,7 @@ pub(crate) async fn execute_prepared_response_create_request_stream(
         websocket,
         metadata,
         pool_return,
-        reused,
+        generate,
         stream_idle_timeout,
         trace,
         response_control,

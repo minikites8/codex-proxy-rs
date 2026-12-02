@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { PrivacyRule } from '@/api/modules/settings/privacy'
+import type { PrivacyRule } from '@/api'
 
 import { defineTableColumns, ZIconButton, ZSwitch, ZTable } from '@codex-proxy/ui'
 import { GripVertical, Pencil, Trash2 } from '@lucide/vue'
@@ -109,7 +109,7 @@ const columns = computed(() => (defineTableColumns<PrivacyRule>([
     key: 'action',
     label: t('settings.privacy.rules.processingMethod'),
     kind: 'meta',
-    size: 'md',
+    size: '2xl',
   },
   {
     key: 'actions',
@@ -129,7 +129,7 @@ const columns = computed(() => (defineTableColumns<PrivacyRule>([
     <p class="sr-only" role="status" aria-live="polite">
       {{ announcement }}
     </p>
-    <ZTable :columns="columns" :data="rules" size="small" class="[&_tbody>tr>td:last-child]:pr-2!" :empty-text="t('settings.privacy.rules.noRulesYetAddOneOrStart')">
+    <ZTable :columns="columns" :data="rules" size="small" :empty-text="t('settings.privacy.rules.noRulesYetAddOneOrStart')">
       <template #enabled="{ row }">
         <div class="flex items-center justify-center">
           <ZSwitch :disabled="disabled" :model-value="row.enabled" :aria-label="t('settings.privacy.rules.enableRule', { name: row.name })" @update:model-value="emit('toggle', row, $event)" />
@@ -138,7 +138,7 @@ const columns = computed(() => (defineTableColumns<PrivacyRule>([
       <template #name="{ row }">
         <div class="grid min-w-0 gap-0.5 py-1.5">
           <span class="truncate font-emphasis text-z-text">{{ row.name }}</span>
-          <span class="truncate font-mono text-z-xs text-z-text-quaternary" :title="row.steps.map(step => step.selector).join('、')">{{ row.steps.map(step => step.selector).join('、') }}</span>
+          <span class="truncate font-mono text-z-xs text-z-text-quaternary">{{ row.steps.map(step => step.selector).join('、') }}</span>
         </div>
       </template>
       <template #scope="{ row }">

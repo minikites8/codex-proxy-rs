@@ -1,16 +1,12 @@
-import type { Account, AccountModelAccess, ApiKeyConfiguration, BpsAccountOptions } from '@/api'
-import { computed, ref, shallowRef, watch } from 'vue'
+import type { Account, AccountConnectionUpdate, AccountModelAccess } from '@/api'
+import { ref, shallowRef } from 'vue'
 
-import { getAccountDetail, updateAccount } from '@/api'
+import { updateAccount } from '@/api'
 import { useAsyncAction } from '@/composables/useAsyncAction'
-import { useRequestState } from '@/composables/useRequestState'
 import { t } from '@/i18n'
-import { notification as ZNotification } from '@/utils/notification'
-import { errorMessage } from '@/utils/operation'
+import { notification as ZNotification } from '@/plugins/notification'
 import { accountNameUpdate } from '../utils/accountName'
-import { bpsConnectionChanges, parseBpsAccountOptions } from '../utils/bpsConnection'
 import { accountSchedulingValues, concurrencyLimitInput } from '../utils/schedulingForm'
-import { emptyApiKeyAccountForm, isOAuthTransportAccount, isOpenAiApiKeyAccount, parseApiKeyConfiguration } from '../utils/upstreamApiKey'
 
 export function useAccountEditor(options: {
   reloadAccounts: () => Promise<unknown>
@@ -21,6 +17,7 @@ export function useAccountEditor(options: {
   const editingAccount = shallowRef<Account | null>(null)
   const name = shallowRef('')
   const notes = shallowRef('')
+  const platformIcon = shallowRef<string>()
   const schedulingEnabled = shallowRef(true)
   const concurrencyLimit = shallowRef('')
   const weight = shallowRef('1')
@@ -30,61 +27,11 @@ export function useAccountEditor(options: {
   const selectedGroupIds = ref<string[]>([])
   const saveAction = useAsyncAction()
   const saving = saveAction.loading
-  const apiKey = ref(emptyApiKeyAccountForm())
-  const configurationRequest = useRequestState(cause => ZNotification.error({
-    message: errorMessage(cause, t('accounts.editor.loadError')),
-  }))
-  const savedConfiguration = shallowRef<ApiKeyConfiguration>()
-  const oauthTransport = shallowRef<ApiKeyConfiguration['transport'] | ''>('')
-  const savedOAuthTransport = shallowRef<ApiKeyConfiguration['transport']>()
-  const bpsOptions = ref<BpsAccountOptions>()
-  const savedBpsOptions = shallowRef<BpsAccountOptions>()
-  const configurationReady = computed(() => !!savedConfiguration.value
-    || (!!savedOAuthTransport.value && (editingAccount.value?.provider !== 'bps' || !!savedBpsOptions.value)))
-
-  async function loadConfiguration(accountId: string) {
-    const requestId = configurationRequest.start()
-    try {
-      const detail = await getAccountDetail({ accountId }, { signal: configurationRequest.signal, silent: true })
-      if (!configurationRequest.isCurrent(requestId))
-        return
-      if (isOAuthTransportAccount(detail.account)) {
-        const transport = detail.credentialConfiguration?.transport
-        if (transport !== 'http' && transport !== 'prefer_websocket')
-          throw new Error(t('accounts.editor.oauthUnavailable'))
-        if (detail.account.provider === 'bps') {
-          const configuration = parseBpsAccountOptions(detail.credentialConfiguration)
-          if (!configuration)
-            throw new Error(t('accounts.editor.oauthUnavailable'))
-          bpsOptions.value = { ...configuration }
-          savedBpsOptions.value = configuration
-        }
-        oauthTransport.value = transport
-        savedOAuthTransport.value = transport
-        return
-      }
-      const configuration = parseApiKeyConfiguration(detail.credentialConfiguration)
-      if (!configuration)
-        throw new Error(t('accounts.editor.apiKeyUnavailable'))
-      apiKey.value = {
-        ...emptyApiKeyAccountForm(),
-        ...configuration,
-      }
-      savedConfiguration.value = configuration
-    }
-    catch (error) {
-      configurationRequest.fail(requestId, error)
-    }
-    finally {
-      configurationRequest.finish(requestId)
-    }
-  }
-
   function open(account: Account) {
-    clearCredentials()
     editingAccount.value = account
     name.value = account.name
     notes.value = account.notes ?? ''
+    platformIcon.value = account.platformIcon ?? undefined
     proxyMode.value = 'preserve'
     proxyId.value = ''
     schedulingEnabled.value = account.enabled
@@ -96,25 +43,20 @@ export function useAccountEditor(options: {
     }
     selectedGroupIds.value = account.groups.map(group => group.id)
     showEditModal.value = true
-    if (isOpenAiApiKeyAccount(account) || isOAuthTransportAccount(account))
-      void loadConfiguration(account.id)
   }
 
-  async function save() {
+  async function save(connection?: AccountConnectionUpdate) {
     const account = editingAccount.value
     if (!account || saving.value)
-      return
-    const isApiKey = isOpenAiApiKeyAccount(account)
-    const isOAuth = isOAuthTransportAccount(account)
-    const configuration = isApiKey && configurationReady.value
-      ? parseApiKeyConfiguration(apiKey.value)
-      : undefined
-    if ((isApiKey && !configuration) || (isOAuth && !configurationReady.value))
       return
     const scheduling = accountSchedulingValues(concurrencyLimit.value, weight.value)
 
     await saveAction.run(async () => {
-      const settings = {
+      await updateAccount({
+        connection,
+        platformIcon: platformIcon.value === (account.platformIcon ?? undefined)
+          ? undefined
+          : platformIcon.value ?? '',
         accountId: account.id,
         name: accountNameUpdate(name.value, account.name),
         notes: notes.value,
@@ -130,28 +72,6 @@ export function useAccountEditor(options: {
         groupIds: [
           ...new Set(selectedGroupIds.value),
         ],
-      }
-      const connectionChanged = isApiKey && (
-        apiKey.value.apiKey !== ''
-        || apiKey.value.base_url.trim() !== savedConfiguration.value?.base_url
-        || apiKey.value.protocol !== savedConfiguration.value?.protocol
-        || apiKey.value.transport !== savedConfiguration.value?.transport
-      )
-      const bpsChanges = account.provider === 'bps'
-        ? bpsConnectionChanges(bpsOptions.value, savedBpsOptions.value)
-        : undefined
-      await updateAccount({
-        ...settings,
-        connection: connectionChanged && configuration
-          ? {
-              baseUrl: configuration.base_url.trim(),
-              protocol: configuration.protocol,
-              transport: configuration.transport,
-              apiKey: apiKey.value.apiKey || undefined,
-            }
-          : isOAuth && configurationReady.value && oauthTransport.value && (oauthTransport.value !== savedOAuthTransport.value || bpsChanges)
-            ? { transport: oauthTransport.value, ...bpsChanges }
-            : undefined,
       })
       showEditModal.value = false
       ZNotification.success({
@@ -164,33 +84,12 @@ export function useAccountEditor(options: {
     })
   }
 
-  watch(showEditModal, (open) => {
-    if (!open)
-      configurationRequest.invalidate({ resetLoading: false })
-  })
-
-  function clearCredentials() {
-    configurationRequest.invalidate()
-    apiKey.value = {
-      ...emptyApiKeyAccountForm(),
-      transport: '',
-    }
-    savedConfiguration.value = undefined
-    oauthTransport.value = ''
-    savedOAuthTransport.value = undefined
-    bpsOptions.value = undefined
-    savedBpsOptions.value = undefined
-  }
-
   return {
-    apiKey,
-    oauthTransport,
-    bpsOptions,
-    configurationReady,
     showEditModal,
     editingAccount,
     name,
     notes,
+    platformIcon,
     schedulingEnabled,
     concurrencyLimit,
     weight,
@@ -201,6 +100,5 @@ export function useAccountEditor(options: {
     saving,
     open,
     save,
-    clearCredentials,
   }
 }

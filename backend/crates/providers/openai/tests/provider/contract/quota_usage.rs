@@ -1,6 +1,189 @@
-//! 失败流的额度观测不能冒充使用，真实输出仍应阻止本轮预热
+//! 验证推理失败与真实使用在额度恢复和预热中的不同作用
 
 use super::*;
+
+#[tokio::test]
+async fn inflight_quota_observations_preserve_a_newer_refresh() {
+    for websocket in [false, true] {
+        for headers in [false, true] {
+            for ending in ["completed", "failed", "disconnect"] {
+                let store = Arc::new(MemoryAccountStore::default());
+                let id = "acct_provider_contract";
+                create_account(&store, id).await;
+                let reset_at = Utc::now().timestamp() + 604800;
+                let (base_url, release, server) =
+                    paused_quota_stream(websocket, headers, ending, reset_at - 3600).await;
+                let provider = provider_with_base_url(&store, base_url);
+                let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
+                    ProtocolPayload::json_object(
+                        "openai",
+                        json!({"model": "gpt-5.4", "input": "hello"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    )
+                    .unwrap()
+                    .with_context(Map::from_iter([(
+                        "use_websocket".to_owned(),
+                        json!(websocket),
+                    )])),
+                ));
+                let mut stream = provider
+                    .execute(
+                        planned_request("openai", operation),
+                        context("req_quota_order", CancellationToken::new()),
+                    )
+                    .await
+                    .unwrap();
+                // 已消费首个业务事件，保证此前额度头或事件已被采集，流仍未结束
+                timeout(Duration::from_secs(5), async {
+                    while let Some(event) = stream.next().await {
+                        if event
+                            .unwrap()
+                            .wire_event()
+                            .is_some_and(|wire| wire.event_type() == Some("response.created"))
+                        {
+                            return;
+                        }
+                    }
+                    panic!("stream ended before refresh");
+                })
+                .await
+                .unwrap();
+
+                let usage_server = MockServer::start().await;
+                Mock::given(method("GET"))
+                    .and(path("/api/codex/usage"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({"rate_limit": {
+                        "allowed": true, "primary_window": {
+                            "used_percent": 0, "limit_window_seconds": 604800, "reset_at": reset_at
+                        }
+                    }})))
+                    .expect(1).mount(&usage_server).await;
+                let (_, quota) = provider_and_quota_with_affinity_and_base_url_and_leases(
+                    &store,
+                    Arc::new(MemorySessionAffinity::default()),
+                    usage_server.uri(),
+                    Arc::new(TestLeaseCoordinator::default()),
+                    0,
+                );
+                let account_id = ProviderAccountId::new(id).unwrap();
+                quota.refresh_account(&account_id).await.unwrap();
+                let refreshed = store.quota_json(id).unwrap();
+                let refreshed_at = quota
+                    .read_account(&account_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .observed_at();
+                release.send(()).unwrap();
+                let mut failed = false;
+                timeout(Duration::from_secs(5), async {
+                    while let Some(event) = stream.next().await {
+                        failed |= event.is_err();
+                    }
+                })
+                .await
+                .unwrap();
+                server.await.unwrap();
+                assert_eq!(
+                    failed,
+                    ending != "completed",
+                    "{websocket}/{headers}/{ending}"
+                );
+                assert_eq!(
+                    store.quota_json(id).unwrap(),
+                    refreshed,
+                    "{websocket}/{headers}/{ending}"
+                );
+                assert_eq!(
+                    quota
+                        .read_account(&account_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .observed_at(),
+                    refreshed_at
+                );
+            }
+        }
+    }
+}
+
+async fn paused_quota_stream(
+    websocket: bool,
+    headers: bool,
+    ending: &'static str,
+    reset_at: i64,
+) -> (String, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let (release, released) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let quota_headers = [
+            ("x-codex-primary-used-percent", "95".to_owned()),
+            ("x-codex-primary-window-minutes", "10080".to_owned()),
+            ("x-codex-primary-reset-at", reset_at.to_string()),
+        ];
+        let mut initial = Vec::new();
+        if !headers {
+            initial.push(json!({"type": "codex.rate_limits", "rate_limits": {
+                "primary": {"used_percent": 95, "window_minutes": 10080, "reset_at": reset_at}
+            }}));
+        }
+        initial.push(json!({"type": "response.created", "response": {"id": "resp_quota_usage", "model": "gpt-5.4"}}));
+        let terminal = if ending == "completed" {
+            json!({"type": "response.completed", "response": {"id": "resp_quota_usage", "model": "gpt-5.4", "status": "completed", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}})
+        } else {
+            json!({"type": "response.failed", "response": {"error": {"code": "server_error", "message": "failed"}}})
+        };
+        if websocket {
+            let mut socket =
+                crate::transport::accept_codex_test_websocket_with(socket, |_, response| {
+                    if headers {
+                        for (name, value) in &quota_headers {
+                            response.headers_mut().insert(*name, value.parse().unwrap());
+                        }
+                    }
+                })
+                .await;
+            socket.next().await.unwrap().unwrap();
+            for event in initial {
+                socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            released.await.unwrap();
+            if ending != "disconnect" {
+                socket
+                    .send(Message::Text(terminal.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        } else {
+            read_http_request(&mut socket).await;
+            let mut response = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n".to_owned();
+            if headers {
+                for (name, value) in &quota_headers {
+                    response.push_str(&format!("{name}: {value}\r\n"));
+                }
+            }
+            response.push_str("\r\n");
+            socket.write_all(response.as_bytes()).await.unwrap();
+            for event in initial {
+                write_http_chunk(&mut socket, &sse_event(event)).await;
+            }
+            released.await.unwrap();
+            if ending != "disconnect" {
+                write_http_chunk(&mut socket, &sse_event(terminal)).await;
+                socket.write_all(b"0\r\n\r\n").await.unwrap();
+            }
+        }
+    });
+    (base_url, release, task)
+}
 
 #[tokio::test]
 async fn stream_quota_facts_skip_warmup_only_after_usage() {
@@ -203,4 +386,107 @@ async fn disconnected_stream_preserves_quota_facts_without_marking_usage() {
         Some(&json!(0.0))
     );
     assert!(saved.get("_cpr_bucket_last_used_at").is_none());
+}
+
+#[tokio::test]
+async fn duration_only_usage_limit_tracks_the_window_named_by_the_denial() {
+    for (minutes, other_minutes, other_used, active_limit, recovers) in [
+        (300, 10080, 45, "codex", true),
+        (10080, 300, 45, "", true),
+        (43200, 10080, 45, "", true),
+        (10080, 300, 100, "", false),
+        (10080, 10080, 45, "", false),
+        (10080, 300, 45, "spark", false),
+    ] {
+        let store = Arc::new(MemoryAccountStore::default());
+        let id = "acct_provider_contract";
+        create_account(&store, id).await;
+        let account = store.account(id).unwrap();
+        let now = Utc::now().timestamp();
+        let usage = |used, reset| {
+            json!({"rate_limit": {
+                "allowed": true,
+                "primary_window": {"used_percent": other_used, "limit_window_seconds": i64::from(other_minutes) * 60, "reset_at": now + 7200},
+                "secondary_window": {"used_percent": used, "limit_window_seconds": i64::from(minutes) * 60, "reset_at": reset}
+            }})
+        };
+        let observed_at = SystemTime::now() - Duration::from_secs(120);
+        store
+            .compare_and_swap_quota(QuotaObservation {
+                account_id: account.id().clone(),
+                expected_revision: account.revision(),
+                quota: OpaqueProviderData::new(usage(99, now - 60).as_object().unwrap().clone()),
+                observed_at,
+                state: QuotaState::allowed(observed_at),
+                quota_pause: None,
+                expected_connection: None,
+                plan_type: None,
+            })
+            .await
+            .unwrap();
+
+        let server = MockServer::start().await;
+        let (provider, quota) = provider_and_quota_with_affinity_and_base_url_and_leases(
+            &store,
+            Arc::new(MemorySessionAffinity::default()),
+            server.uri(),
+            Arc::new(TestLeaseCoordinator::default()),
+            0,
+        );
+        let error = json!({"type": "usage_limit_reached", "code": "usage_limit_reached",
+            "limit_window_minutes": minutes});
+        let mut refusal = if minutes == 43200 {
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_event(json!({"type": "response.failed",
+                    "response": {"id": "resp_limit", "status": "failed", "error": error}})))
+        } else {
+            ResponseTemplate::new(429).set_body_json(json!({"error": error}))
+        };
+        if !active_limit.is_empty() {
+            refusal = refusal.insert_header("x-codex-active-limit", active_limit);
+        }
+        Mock::given(method("POST"))
+            .and(path("/codex/responses"))
+            .respond_with(refusal)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/codex/usage"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(usage(0, now + i64::from(minutes) * 60)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut stream = provider
+            .execute(
+                planned_request("openai", http_generate_operation()),
+                context("req_usage_window", CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        let failure = loop {
+            if let Err(error) = stream.next().await.expect("quota refusal") {
+                break error;
+            }
+        };
+        assert_eq!(failure.kind(), ProviderErrorKind::QuotaExhausted);
+        let denied = store.account(id).unwrap().quota();
+        assert_eq!(denied.evidence(), Some(QuotaEvidence::UsageLimitReached));
+        assert_eq!(denied.reset_at(), None);
+        assert_eq!(
+            denied.limit_window_minutes(),
+            (active_limit != "spark").then_some(minutes)
+        );
+
+        let summary = quota.synchronize().await.unwrap();
+        assert_eq!(
+            summary.updated,
+            u64::from(recovers),
+            "{minutes}/{other_minutes} {other_used} {active_limit}"
+        );
+        assert_eq!(store.account(id).unwrap().quota().is_exhausted(), !recovers);
+    }
 }

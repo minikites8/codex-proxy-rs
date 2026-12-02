@@ -45,8 +45,8 @@ pub use gateway_core::account::RotationStrategy;
 /// 运行设置的共同值；版本、Provider 画像更新和数据库秘密由外层类型拥有
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RuntimeSettingsValues {
-    pub openai_oauth_guardian_review_model: bool,
-    pub openai_request_country: gateway_core::account::OpenAiRequestCountry,
+    pub openai_websocket_pool: gateway_core::settings::OpenAiWebSocketPoolSettings,
+    pub openai_request_settings: gateway_core::settings::OpenAiRequestSettings,
     pub codex_privacy_policy: gateway_core::settings::privacy::CodexPrivacyPolicy,
     pub request_location_enabled: bool,
     pub request_location: gateway_core::account::RequestLocation,
@@ -60,9 +60,9 @@ pub struct RuntimeSettingsValues {
     pub switch_account_on_queue_failure: bool,
     pub max_retry_after_seconds: u32,
     pub openai_guardian_reserved_concurrency: u32,
-    pub openai_account_affinity: gateway_core::account::AccountAffinity,
+    pub account_affinity: gateway_core::account::AccountAffinity,
     pub max_account_rotations: u32,
-    pub openai_session_affinity_ttl_hours: u32,
+    pub session_affinity_ttl_hours: u32,
     pub responses_max_decompressed_body_bytes: u64,
     pub smart_scheduling: gateway_core::account::SmartSchedulingConfig,
     pub quota_reset_window_weights: gateway_core::account::ResetWindowWeights,
@@ -71,6 +71,7 @@ pub struct RuntimeSettingsValues {
     pub usage_retention_days: u32,
     pub ops_event_retention_days: u32,
     pub audit_retention_days: u32,
+    pub prompt_rewrite_rules: Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>,
     pub account_error_protection: gateway_core::account::AccountErrorProtection,
     pub account_warmup_enabled: bool,
     pub account_warmup_cron: String,
@@ -192,6 +193,9 @@ impl From<RuntimeSettings> for ReplaceRuntimeSettings {
 impl RuntimeSettingsValues {
     /// 校验共同事实，返回字段名供边界转换错误；SQL 类型转换仍由 Store 处理
     pub fn validate(&self) -> Result<(), &'static str> {
+        for rule in &self.prompt_rewrite_rules {
+            rule.validate().map_err(|_| "prompt_rewrite_rules")?;
+        }
         if !(1..=1440).contains(&self.reset_credit_lead_minutes) {
             return Err("reset_credit_lead_minutes");
         }
@@ -201,9 +205,8 @@ impl RuntimeSettingsValues {
         {
             return Err("reset_credit_max_weekly_remaining_percent");
         }
-        self.openai_request_country
-            .validate()
-            .map_err(|_| "openai_request_country")?;
+        self.openai_websocket_pool.validate()?;
+        self.openai_request_settings.validate()?;
         self.request_location
             .validate()
             .map_err(|_| "request_location")?;
@@ -213,7 +216,7 @@ impl RuntimeSettingsValues {
             self.key_queue_timeout_seconds,
             self.account_queue_timeout_seconds,
             self.max_account_rotations,
-            self.openai_session_affinity_ttl_hours,
+            self.session_affinity_ttl_hours,
         )?;
         gateway_core::settings::response_body_limit(self.responses_max_decompressed_body_bytes)?;
         gateway_core::settings::client_min_versions(

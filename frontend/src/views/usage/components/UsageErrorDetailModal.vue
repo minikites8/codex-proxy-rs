@@ -4,8 +4,8 @@ import type { UsageRecordDetail } from '@/api'
 import { ZButton, ZDialog } from '@codex-proxy/ui'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { usageDisplayOutcome, usageSendStateText } from '@/components/usage/shared/errors'
-import { usageAccountText, usageModelDisplay, usageTransportType } from '@/components/usage/shared/presenter'
+import { usageDisplayOutcome, usageSendStateText } from '@/components/usage-records-table/errors'
+import { usageAccountText, usageModelDisplay, usageTransportType } from '@/components/usage-records-table/presenter'
 import { formatDuration } from '@/utils/format'
 import { attemptOutcomeClass, attemptOutcomeText, visibleResponseText } from '../utils/detail'
 import DiagnosticsDownloadButton from './DiagnosticsDownloadButton.vue'
@@ -17,7 +17,7 @@ import UsageStatusCodeBadge from './UsageStatusCodeBadge.vue'
 
 const props = defineProps<{ record: UsageRecordDetail | null, loading?: boolean, error?: string }>()
 
-const emit = defineEmits<{ retry: [] }>()
+const emit = defineEmits<{ retry: [], close: [] }>()
 
 const { t } = useI18n({ useScope: 'global' })
 
@@ -139,6 +139,7 @@ const attempts = computed(() => (props.record?.attempts ?? []).map(attempt => ({
       label: t('accounts.account'),
       value: usageAccountText(attempt),
       mono: true,
+      wrap: true,
     },
     {
       label: t('usage.error.platform'),
@@ -177,7 +178,7 @@ const attempts = computed(() => (props.record?.attempts ?? []).map(attempt => ({
 </script>
 
 <template>
-  <ZDialog v-model="open" :title="t('usage.error.errorDetails')" :description="t('usage.error.description')" type="danger" width="64rem">
+  <ZDialog v-model="open" destroy-on-close :title="t('usage.error.errorDetails')" :description="t('usage.error.description')" type="danger" width="64rem" @close="emit('close')">
     <UsageDetailState v-if="loading || error" variant="error" :loading="!!loading" :error="error" @retry="emit('retry')" />
     <div v-else-if="record" class="grid min-w-0 gap-3">
       <UsageErrorDiagnosis :record="record" />

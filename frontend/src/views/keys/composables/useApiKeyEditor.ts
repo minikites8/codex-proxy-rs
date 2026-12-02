@@ -1,13 +1,15 @@
-import type { ApiKey, ApiKeyPeerSharing } from '@/api'
-import type { ProviderRequestProfiles, ProviderRequestProfileUpdates } from '@/api/modules/settings/profiles'
+import type { ApiKey, ApiKeyPeerSharing, ApiKeyValidity, ProviderRequestProfiles } from '@/api'
 import { cloneDeep } from 'es-toolkit'
 import { ref, shallowRef } from 'vue'
 import { createApiKey, updateApiKey } from '@/api'
+import { requestProfileChanges } from '@/components/request-profile/changes'
 import { useAsyncAction } from '@/composables/useAsyncAction'
 import { t } from '@/i18n'
-import { notification as ZNotification } from '@/utils/notification'
+import { notification as ZNotification } from '@/plugins/notification'
+import { decodeKeyProfiles, encodeKeyProfiles } from '@/providers/openai/request-profile/installationSeed'
 
 export interface ApiKeyFormValue {
+  validity: ApiKeyValidity
   peerSharing: ApiKeyPeerSharing
   providerRequestProfileOverrides: ProviderRequestProfiles
   installationSeed: string
@@ -66,6 +68,7 @@ export function useApiKeyEditor(options: {
     await savingKeyAction.run(
       async () => {
         const payload = {
+          validity: { ...form.value.validity },
           peerSharing: { ...form.value.peerSharing },
           name: form.value.name.trim(),
           label: form.value.label.trim() || null,
@@ -77,24 +80,16 @@ export function useApiKeyEditor(options: {
           dailyLimitUsd: form.value.dailyLimitUsd.trim() || '0',
           weeklyLimitUsd: form.value.weeklyLimitUsd.trim() || '0',
         }
-        const profiles = cloneDeep(form.value.providerRequestProfileOverrides)
-        const installationSeed = form.value.installationSeed
-        if (installationSeed) {
-          // 仅设置种子时仍继承全局 UA，不在 Key 中复制当前全局值
-          profiles.openai = profiles.openai
-            ? { ...profiles.openai, installationSeed }
-            : {
-                inherit: { installationSeed },
-              }
-        }
+        const profiles = encodeKeyProfiles(form.value.providerRequestProfileOverrides, form.value.installationSeed)
         const current = editingKey.value
         let created: { key: string, name: string } | undefined
         if (current) {
+          const original = decodeKeyProfiles(current.providerRequestProfileOverrides)
           await updateApiKey({
             id: current.id,
             ...payload,
-            providerRequestProfileOverrides: profileOverrideUpdates(
-              current.providerRequestProfileOverrides,
+            providerRequestProfileOverrides: requestProfileChanges(
+              encodeKeyProfiles(original.profiles, original.installationSeed),
               profiles,
             ),
           })
@@ -145,6 +140,7 @@ export function useApiKeyEditor(options: {
 
 function emptyForm(): ApiKeyFormValue {
   return {
+    validity: { startsAt: null, expiresAt: null },
     peerSharing: {
       enabled: false,
       sharePool: false,
@@ -164,18 +160,6 @@ function emptyForm(): ApiKeyFormValue {
   }
 }
 
-function profileOverrideUpdates(
-  previous: ProviderRequestProfiles,
-  current: ProviderRequestProfiles,
-): ProviderRequestProfileUpdates {
-  const updates: ProviderRequestProfileUpdates = cloneDeep(current)
-  for (const provider of Object.keys(previous)) {
-    if (!Object.hasOwn(current, provider))
-      updates[provider] = null
-  }
-  return updates
-}
-
 function limitInputValue(limit: string | number) {
   return Number(limit) === 0
     ? ''
@@ -183,17 +167,9 @@ function limitInputValue(limit: string | number) {
 }
 
 export function apiKeyFormValue(key: ApiKey): ApiKeyFormValue {
-  const profiles = cloneDeep(key.providerRequestProfileOverrides)
-  const openai = profiles.openai
-  const identity = (openai?.inherit as Record<string, unknown> | undefined) ?? openai
-  const installationSeed = typeof identity?.installationSeed === 'string'
-    ? identity.installationSeed
-    : ''
-  if (openai?.inherit)
-    delete profiles.openai
-  else if (openai)
-    delete openai.installationSeed
+  const { profiles, installationSeed } = decodeKeyProfiles(cloneDeep(key.providerRequestProfileOverrides))
   return {
+    validity: { ...key.validity },
     peerSharing: { ...key.peerSharing },
     providerRequestProfileOverrides: profiles,
     installationSeed,

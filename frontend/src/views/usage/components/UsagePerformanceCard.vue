@@ -6,9 +6,9 @@ import { ZCard, ZEmpty, ZSegmented } from '@codex-proxy/ui'
 
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import BaseChart from '@/components/charts/BaseChart.vue'
-import { zeroInactiveValues } from '@/components/charts/timeSeriesGap'
-import { chartTooltipContent, tooltipIndex, tooltipRows } from '@/components/charts/tooltip'
+import BaseChart from '@/components/base-chart/index.vue'
+import { zeroInactiveValues } from '@/components/base-chart/timeSeriesGap'
+import { chartTooltipContent, tooltipIndex, tooltipRows } from '@/components/base-chart/tooltip'
 import { useChartPalette } from '@/composables/useChartPalette'
 import { formatLocalizedCompactNumber as formatCompactNumber, formatDuration } from '@/utils/format'
 
@@ -249,8 +249,8 @@ function formatThroughput(value: number | null) {
           :class="activeView === 'load' ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'"
         >
           <div v-for="metric in summaryMetrics" :key="metric.label" class="grid min-w-0 gap-1 px-2">
-            <span class="truncate text-[10px] font-bold text-z-text-quaternary" :title="metric.label">{{ metric.label }}</span>
-            <strong class="truncate font-mono text-z-base font-heavy tabular-nums text-z-text" :title="metric.value">
+            <span class="truncate text-[10px] font-bold text-z-text-quaternary">{{ metric.label }}</span>
+            <strong class="truncate font-mono text-z-base font-heavy tabular-nums text-z-text">
               {{ metric.value }}
             </strong>
           </div>

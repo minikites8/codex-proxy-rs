@@ -126,11 +126,10 @@ impl CodexCredentialQuotaService {
         account_id: &ProviderAccountId,
     ) -> Result<CodexRateLimitResetCredits, CodexResetCreditsError> {
         let account = self.reset_credit_account(account_id).await?;
-        let client = CodexBackendClient::new(
-            self.http.clone(),
-            self.base_url.clone(),
-            self.profile.clone(),
-        );
+        let client = self
+            .global_profile_client()
+            .await
+            .map_err(|_| CodexResetCreditsError::TransportUnavailable)?;
         let credential = self
             .repository
             .load_runtime_credential(&account)
@@ -157,11 +156,10 @@ impl CodexCredentialQuotaService {
         let entry = self.reset_consume_locks.entry(account_id);
         let _guard = entry.lock().await;
         let account = self.reset_credit_account(account_id).await?;
-        let client = CodexBackendClient::new(
-            self.http.clone(),
-            self.base_url.clone(),
-            self.profile.clone(),
-        );
+        let client = self
+            .global_profile_client()
+            .await
+            .map_err(|_| CodexResetCreditsError::TransportUnavailable)?;
         let credential = self
             .repository
             .load_runtime_credential(&account)
@@ -172,7 +170,8 @@ impl CodexCredentialQuotaService {
             credential,
         };
         let request_id = format!("reset_credit_consume_{}", Uuid::now_v7().simple());
-        consume_reset_credit_once(
+        let started_at = chrono::Utc::now();
+        let result = consume_reset_credit_once(
             &client,
             &prepared,
             &request_id,
@@ -180,7 +179,28 @@ impl CodexCredentialQuotaService {
             redeem_request_id,
         )
         .await
-        .map_err(|error| map_reset_credit_attempt_error(error, true))
+        .map_err(|error| map_reset_credit_attempt_error(error, true))?;
+        if matches!(result.code.as_str(), "reset" | "already_redeemed")
+            && let Err(error) = self
+                .register_weekly_reset(
+                    &prepared.account,
+                    started_at,
+                    redeem_request_id,
+                    result
+                        .credit
+                        .as_ref()
+                        .map(|card| card.id.as_str())
+                        .or(credit_id),
+                )
+                .await
+        {
+            tracing::warn!(
+                account_id = %account_id,
+                error = %error,
+                "OpenAI quota bucket warmup after reset-credit consume failed"
+            );
+        }
+        Ok(result)
     }
 
     async fn reset_credit_account(

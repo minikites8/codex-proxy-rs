@@ -150,6 +150,7 @@ impl SnapshotStorePort for PgRuntimeSnapshotRepository {
                     )
                     .with_name_snapshot(key.name_snapshot)
                     .with_request_profiles(key.request_profiles)
+                    .with_validity(key.validity)
                     .with_peer_sharing(key.peer_sharing)
                 })
                 .collect();
@@ -222,6 +223,8 @@ struct SnapshotSettingsRow {
     pricing_overrides_json: sqlx::types::Json<gateway_core::metering::PricingOverrides>,
     config_revision: i64,
     account_error_protection_revision: i64,
+    prompt_rewrite_rules_json:
+        sqlx::types::Json<Vec<gateway_core::settings::prompt_rewrite::PromptRewriteRule>>,
     account_error_protection_json: sqlx::types::Json<gateway_core::account::AccountErrorProtection>,
     max_concurrent_per_account: i64,
     smart_scheduling_json: sqlx::types::Json<gateway_core::account::SmartSchedulingConfig>,
@@ -237,11 +240,12 @@ struct SnapshotSettingsRow {
     switch_account_on_queue_failure: bool,
     max_retry_after_seconds: i64,
     openai_guardian_reserved_concurrency: i64,
-    openai_oauth_guardian_review_model: bool,
-    openai_request_country_json: sqlx::types::Json<gateway_core::account::OpenAiRequestCountry>,
-    openai_account_affinity: String,
+    openai_websocket_pool_json:
+        sqlx::types::Json<gateway_core::settings::OpenAiWebSocketPoolSettings>,
+    openai_request_settings_json: sqlx::types::Json<gateway_core::settings::OpenAiRequestSettings>,
+    account_affinity: String,
     max_account_rotations: i64,
-    openai_session_affinity_ttl_hours: i64,
+    session_affinity_ttl_hours: i64,
     request_location_json: sqlx::types::Json<gateway_core::account::RequestLocation>,
     codex_privacy_policy_json:
         sqlx::types::Json<gateway_core::settings::privacy::CodexPrivacyPolicy>,
@@ -255,7 +259,7 @@ async fn load_settings(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> StoreResult<(Revision, SettingsValues)> {
     let row = sqlx::query_as::<_, SnapshotSettingsRow>(
-        "select config_revision, account_error_protection_revision, account_error_protection_json, max_concurrent_per_account, rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, min_codex_desktop_version, min_codex_cli_version, max_waiting_per_key, max_waiting_per_account, key_queue_timeout_seconds, account_queue_timeout_seconds, switch_account_on_queue_failure, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_oauth_guardian_review_model, openai_request_country_json, openai_account_affinity, max_account_rotations, openai_session_affinity_ttl_hours, request_location_json, request_location_enabled, codex_privacy_policy_json, responses_max_decompressed_body_bytes, provider_request_profiles_json, pricing_overrides_json, pricing_synced_json from runtime_settings where id = 1",
+        "select config_revision, prompt_rewrite_rules_json, account_error_protection_revision, account_error_protection_json, max_concurrent_per_account, rotation_strategy, smart_scheduling_json, quota_reset_window_weights_json, model_mappings_json, min_codex_desktop_version, min_codex_cli_version, max_waiting_per_key, max_waiting_per_account, key_queue_timeout_seconds, account_queue_timeout_seconds, switch_account_on_queue_failure, max_retry_after_seconds, openai_guardian_reserved_concurrency, openai_request_settings_json, openai_websocket_pool_json, account_affinity, max_account_rotations, session_affinity_ttl_hours, request_location_json, request_location_enabled, codex_privacy_policy_json, responses_max_decompressed_body_bytes, provider_request_profiles_json, pricing_overrides_json, pricing_synced_json from runtime_settings where id = 1",
     )
     .fetch_optional(&mut **transaction)
     .await
@@ -280,15 +284,15 @@ async fn load_settings(
         .with_openai_guardian_reserved_concurrency(to_u32(
             row.openai_guardian_reserved_concurrency,
         )?)
-        .with_openai_oauth_guardian_review_model(row.openai_oauth_guardian_review_model)
-        .with_openai_request_country(row.openai_request_country_json.0)
-        .with_openai_account_affinity(
-            gateway_core::account::AccountAffinity::parse(&row.openai_account_affinity)
+        .with_openai_websocket_pool(row.openai_websocket_pool_json.0)
+        .with_openai_request_settings(row.openai_request_settings_json.0)
+        .with_account_affinity(
+            gateway_core::account::AccountAffinity::parse(&row.account_affinity)
                 .ok_or_else(|| invalid("invalid account affinity"))?,
         )
         .with_max_account_rotations(to_u32(row.max_account_rotations)?)
         .with_max_retry_after_seconds(to_u32(row.max_retry_after_seconds)?)
-        .with_openai_session_affinity_ttl_hours(to_u32(row.openai_session_affinity_ttl_hours)?)
+        .with_session_affinity_ttl_hours(to_u32(row.session_affinity_ttl_hours)?)
         .with_smart_scheduling(row.smart_scheduling_json.0)
         .with_quota_reset_window_weights(row.quota_reset_window_weights_json.0)
         .with_request_profiles(decode_request_profiles(
@@ -304,6 +308,7 @@ async fn load_settings(
         })
         .with_request_location(row.request_location_json.0, row.request_location_enabled)
         .with_codex_privacy_policy(row.codex_privacy_policy_json.0)
+        .with_prompt_rewrite_rules(row.prompt_rewrite_rules_json.0)
         .with_account_error_protection(row.account_error_protection_json.0)
         .with_account_error_protection_revision(to_u64(row.account_error_protection_revision)?)
         .with_concurrency_queues(
@@ -330,12 +335,14 @@ async fn load_client_keys(
             sqlx::types::Json<BTreeMap<String, serde_json::Map<String, serde_json::Value>>>,
             String,
             sqlx::types::Json<gateway_core::policy::ClientPeerSharing>,
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
         ),
     >(
         "select k.id, k.key,
                 coalesce(array_agg(kg.account_group_id order by kg.account_group_id)
                   filter (where kg.account_group_id is not null), '{}') as group_ids,
-                k.max_concurrency, k.requests_per_minute, k.provider_request_profiles_json, k.name, k.peer_sharing_json
+                k.max_concurrency, k.requests_per_minute, k.provider_request_profiles_json, k.name, k.peer_sharing_json, k.starts_at, k.expires_at
          from client_api_keys k
          left join client_api_key_groups kg on kg.client_api_key_id = k.id
          where k.enabled
@@ -351,6 +358,10 @@ async fn load_client_keys(
             key.request_profiles = decode_request_profiles(row.5.0)?;
             key.name_snapshot = Some(row.6);
             key.peer_sharing = row.7.0;
+            key.validity = gateway_core::policy::ClientKeyValidity {
+                starts_at: row.8,
+                expires_at: row.9,
+            };
             Ok(key)
         })
         .collect()

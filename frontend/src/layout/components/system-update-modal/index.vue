@@ -20,8 +20,9 @@ import { storeToRefs } from 'pinia'
 import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { checkSystemRestart } from '@/api'
+import { systemUpdateChannelLabels } from '@/layout/constants/system-update-channels'
+import { notification as ZNotification } from '@/plugins/notification'
 import { useSystemUpdateStore } from '@/stores/modules/system-update'
-import { notification as ZNotification } from '@/utils/notification'
 import { errorMessage } from '@/utils/operation'
 import {
   resolveSystemUpdateLogClasses,
@@ -107,13 +108,7 @@ const channelLabels = computed(() => ({
 }))
 const channelOptions = computed(() => availableChannels.value.map(value => ({
   value,
-  label: {
-    stable: 'Stable',
-    rc: 'RC',
-    beta: 'Beta',
-    alpha: 'Alpha',
-    exp: 'Exp',
-  }[value],
+  label: systemUpdateChannelLabels[value],
 })))
 
 async function handleChannelChange(value: string) {
@@ -159,7 +154,7 @@ async function handleCheckUpdates(force = true) {
 
 async function handleUpdateRequest() {
   const detail = updateInfo.value
-  if (!canUpdate.value || !detail)
+  if (!canUpdate.value || !detail?.latestVersion)
     return
   try {
     const result = await updateNow(detail.latestVersion, detail.policy.channel)
@@ -288,7 +283,6 @@ watch(
             </div>
             <p
               class="mt-2 mb-0 h-[1em] truncate font-mono text-z leading-none font-bold text-z-text"
-              :title="item.title || item.value"
             >
               <ZSkeleton
                 v-if="loading || ((checking || changingChannel) && item.key === 'latest')"
@@ -393,7 +387,6 @@ watch(
           </div>
           <span
             class="inline-flex h-6 items-center gap-1.5 rounded-full bg-z-fill-quaternary px-2 text-z-xs leading-none font-bold text-z-text-secondary"
-            :title="updateStreamError || undefined"
           >
             <i
               class="size-1.5 rounded-full"

@@ -288,6 +288,7 @@ async fn aggregate_import_and_signed_correction_survive_native_rebuild_without_s
             ports::store::AccountStore,
         };
         let windows = [AccountUsageWindowQuery {
+            models: None,
             account_id: "account_usage".into(),
             key: "window".into(),
             range: TimeRange {
@@ -402,6 +403,16 @@ async fn empty_native_history_still_shows_aggregates_and_bad_values_return_error
             .request_count,
         7
     );
+    let models = repo
+        .usage_diagnostics(
+            range,
+            NativeFilter::default(),
+            gateway_store::postgres::DiagnosticDimension::Model,
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(models.items[0].providers, ["openai"]);
     store
         .write_aggregates(aggregates(vec![contribution("only", i64::MIN, 90, "1")]))
         .await

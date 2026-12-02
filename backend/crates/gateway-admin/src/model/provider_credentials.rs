@@ -1,6 +1,6 @@
 //! Provider 管理能力交换的中立 Command 与 Result
 
-use std::{fmt, pin::Pin};
+use std::{collections::BTreeSet, fmt, pin::Pin};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -774,11 +774,13 @@ impl fmt::Debug for RotateCredential {
 }
 
 /// 通用账号用量能否可靠归属到一个 Provider quota 窗口
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaLocalUsageAttribution {
     /// 窗口覆盖账号的全部请求，可按账号与时间范围聚合
     AccountWide,
-    /// 窗口需要 Provider / 模型级归属，通用账号聚合不可用
+    /// Provider 已确认该窗口覆盖的上游模型 ID
+    Models(BTreeSet<String>),
+    /// 缺少可用于归属本地用量的事实
     Unavailable,
 }
 
@@ -828,12 +830,46 @@ impl ProviderQuotaWindow {
     }
 }
 
-/// 账号用量统计周期，完整周/月额度优先，随后使用 Provider 提供的本地滚动日统计
+/// 账号用量统计周期，区分上游额度周期与独立的本地统计范围
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AccountUsagePeriod {
     Weekly,
     Monthly,
     Daily,
+    RecentWeek,
+}
+
+/// 缺少可归属整号的额度窗口时，Provider 选择的本地用量范围
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AccountUsageLookback {
+    #[default]
+    RollingDay,
+    RecentWeek,
+}
+
+impl AccountUsageLookback {
+    pub(crate) fn range(
+        self,
+        now: DateTime<Utc>,
+        timezone: gateway_core::time::DeploymentTimeZone,
+    ) -> Result<super::observability::TimeRange, super::AdminModelError> {
+        use super::observability::{CalendarPeriod, TimeRange};
+
+        match self {
+            Self::RollingDay => Ok(TimeRange {
+                start: now - chrono::Duration::hours(24),
+                end: now,
+            }),
+            Self::RecentWeek => TimeRange::calendar_at(CalendarPeriod::SevenDays, now, timezone),
+        }
+    }
+
+    pub(crate) fn period(self) -> AccountUsagePeriod {
+        match self {
+            Self::RollingDay => AccountUsagePeriod::Daily,
+            Self::RecentWeek => AccountUsagePeriod::RecentWeek,
+        }
+    }
 }
 
 /// Provider 解释 quota 所需的公共请求事实
@@ -858,6 +894,8 @@ pub struct ProviderQuota {
     pub upstream: Option<super::upstream_info::ProviderUpstreamInfo>,
     /// 上游额度响应明确提供的套餐，可用于补全账号展示
     pub plan_type: Option<String>,
+    /// 与同一观测中的套餐配套的展示文本
+    pub plan_type_display: Option<String>,
     pub observed_at: Option<DateTime<Utc>>,
     pub refresh_token_expires_at: Option<DateTime<Utc>>,
     pub windows: Vec<ProviderQuotaWindow>,
@@ -1014,14 +1052,23 @@ pub struct ProviderResetCreditResult {
     pub credit: Option<ProviderResetCredit>,
 }
 
-impl ProviderQuota {
-    /// 保留账号已有的套餐子类型，仅在缺失时使用上游额度快照补全
-    pub(crate) fn fill_missing_plan_type(&self, account_plan_type: &mut Option<String>) {
-        if explicit_plan_type(account_plan_type.as_deref()).is_none() {
-            *account_plan_type = explicit_plan_type(self.plan_type.as_deref()).map(str::to_owned);
-        }
+/// 用额度观测补齐缺失的套餐 ID，只采用与账号套餐相符的描述
+pub fn resolve_observed_plan<'a>(
+    account_plan_type: &mut Option<String>,
+    observed_type: Option<&str>,
+    observed_display: Option<&'a str>,
+) -> Option<&'a str> {
+    let observed_type = explicit_plan_type(observed_type);
+    if explicit_plan_type(account_plan_type.as_deref()).is_none() {
+        *account_plan_type = observed_type.map(str::to_owned);
     }
+    observed_display.filter(|_| {
+        observed_type
+            .is_none_or(|id| Some(id.trim()) == account_plan_type.as_deref().map(str::trim))
+    })
+}
 
+impl ProviderQuota {
     /// 选择账号用量统计窗口，同时返回展示所需的周期事实
     ///
     /// 周/月额度使用边界完整、可归属到整个账号的窗口
@@ -1090,9 +1137,6 @@ impl ProviderQuota {
     /// 语义，绝不读取 Provider 私有 JSON
     #[must_use]
     pub fn representative_used_percent(&self) -> Option<f64> {
-        if self.limit_reached {
-            return Some(100.0);
-        }
         self.representative_used_window()
             .map(|(_, used_percent)| used_percent)
     }
@@ -1111,39 +1155,16 @@ impl ProviderQuota {
             })
     }
 
-    /// 将已确认的账号级额度耗尽事实投影到展示窗口
-    ///
-    /// Provider 已指出具体触顶窗口时只归一化这些窗口；否则归一化 Dashboard
-    /// 同样会选择的代表窗口，避免把多个独立额度窗口全部伪造成已用尽
+    /// 只对 Provider 已明确触顶的窗口展示满额，账号耗尽本身不能定位窗口
     pub fn apply_limit_reached_display(&mut self) {
-        if !self.limit_reached {
-            return;
-        }
-        let reached_windows = self
-            .windows
-            .iter()
-            .enumerate()
-            .filter_map(|(index, window)| window.limit_reached.then_some(index))
-            .collect::<Vec<_>>();
-        if !reached_windows.is_empty() {
-            for index in reached_windows {
-                self.windows[index].used_percent = Some(100.0);
+        if self.limit_reached {
+            for window in self
+                .windows
+                .iter_mut()
+                .filter(|window| window.limit_reached)
+            {
+                window.used_percent = Some(100.0);
             }
-            return;
-        }
-        let representative = self
-            .representative_used_window()
-            .map(|(index, _)| index)
-            .or_else(|| {
-                self.windows
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(index, window)| (quota_usage_priority(window), *index))
-                    .map(|(index, _)| index)
-            });
-        if let Some(index) = representative {
-            self.windows[index].used_percent = Some(100.0);
-            self.windows[index].limit_reached = true;
         }
     }
 
@@ -1178,7 +1199,7 @@ impl ProviderQuota {
 fn quota_usage_priority(window: &ProviderQuotaWindow) -> (u8, u8) {
     let attribution = match window.local_usage_attribution {
         QuotaLocalUsageAttribution::AccountWide => 0,
-        QuotaLocalUsageAttribution::Unavailable => 1,
+        QuotaLocalUsageAttribution::Models(_) | QuotaLocalUsageAttribution::Unavailable => 1,
     };
     let duration = match window.group.as_str() {
         "shortTerm" if window.window_seconds.is_some_and(is_week_window) => 1,
@@ -1298,6 +1319,7 @@ impl fmt::Debug for ProviderExport {
 /// 统一账号目录的一行完整结果
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountDirectoryItem {
+    pub platform_icon: Option<String>,
     pub protection_rules: Vec<gateway_core::account::AccountProtectionMatch>,
     pub account: AccountRecord,
     pub capacity: super::accounts::AccountCapacity,
@@ -1306,6 +1328,8 @@ pub struct AccountDirectoryItem {
     pub plan_type_display: Option<String>,
     pub projection: gateway_core::account::AccountStatusProjection,
     pub usage: Option<super::accounts::AccountUsage>,
+    /// Admin 选择的本地统计周期，不要求存在对应的上游额度窗口
+    pub usage_period: Option<AccountUsagePeriod>,
     pub quota: ProviderQuota,
 }
 

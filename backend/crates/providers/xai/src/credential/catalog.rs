@@ -12,12 +12,13 @@ use gateway_core::account::{
 };
 use gateway_core::provider_ports::{
     ProviderCatalogCacheKey, ProviderCatalogCachePort, ProviderCatalogScope,
+    ProviderRuntimePolicyPort,
 };
 use gateway_core::routing::{ProviderCatalogGeneration, ProviderKind};
 
-use super::repository::{GrokCredentialRepository, LoadedGrokCredential};
+use super::repository::{GrokCredentialRepository, LoadedGrokRuntimeCredential};
 use crate::XaiWireProfileState;
-use crate::transport::catalog::{MAX_CATALOG_MODELS, valid_model_slug, validate_etag};
+use crate::transport::catalog::{MAX_CATALOG_MODELS, valid_catalog_model_id, validate_etag};
 use crate::{
     GrokCatalogModel, GrokModelCatalogClient, GrokModelCatalogSession, GrokModelCatalogSnapshot,
     GrokModelCatalogTransport, SecretValue,
@@ -42,7 +43,9 @@ impl GrokCredentialCatalogSeed {
         let mut model_slugs = models.into_iter().map(Into::into).collect::<Vec<_>>();
         if model_slugs.is_empty()
             || model_slugs.len() > MAX_CATALOG_MODELS
-            || model_slugs.iter().any(|model| !valid_model_slug(model))
+            || model_slugs
+                .iter()
+                .any(|model| !valid_catalog_model_id(model))
         {
             return Err(GrokCredentialCatalogError::InvalidCredentialData);
         }
@@ -97,13 +100,22 @@ impl fmt::Debug for GrokCredentialCatalogSeed {
     }
 }
 
-/// xAI 以套餐划分的模型目录作用域
+/// OAuth 按套餐、API Key 按账号和凭据版本划分目录作用域
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GrokCatalogScope(ProviderCatalogScope);
 
 impl GrokCatalogScope {
-    /// 从账号已验证的套餐事实构造目录作用域
+    /// 按认证类型从账号事实构造目录作用域
     pub fn for_account(account: &ProviderAccount) -> Result<Self, GrokCatalogCacheError> {
+        if account.authentication_kind() == super::XAI_AUTHENTICATION_KIND_API_KEY {
+            return ProviderCatalogScope::new(format!(
+                "account:{}:revision:{}",
+                account.id().as_str(),
+                account.revision().get()
+            ))
+            .map(Self)
+            .map_err(|_| GrokCatalogCacheError::InvalidData);
+        }
         let plan = account
             .plan_type()
             .map(str::trim)
@@ -348,6 +360,8 @@ pub enum GrokCredentialCatalogError {
     ConflictingModelFacts,
     #[error("Grok model catalog cache update failed")]
     Cache,
+    #[error("Grok client profile is unavailable")]
+    Profile(#[source] gateway_core::error::ErrorSource),
     #[error("Grok provider account store is unavailable")]
     Store,
 }
@@ -359,6 +373,7 @@ pub struct GrokCredentialCatalogService {
     cache: Arc<dyn GrokCredentialCatalogCache>,
     published: Arc<RwLock<PublishedCatalogState>>,
     wire_profile: XaiWireProfileState,
+    runtime_policy: Arc<dyn ProviderRuntimePolicyPort>,
 }
 
 /// 同一目录模型可由多个套餐的成员账号发现
@@ -377,6 +392,7 @@ impl GrokCredentialCatalogService {
         transport: Arc<dyn GrokModelCatalogTransport>,
         cache: Arc<dyn GrokCredentialCatalogCache>,
         wire_profile: XaiWireProfileState,
+        runtime_policy: Arc<dyn ProviderRuntimePolicyPort>,
     ) -> Self {
         Self {
             repository,
@@ -384,6 +400,7 @@ impl GrokCredentialCatalogService {
             cache,
             published: Arc::new(RwLock::new(PublishedCatalogState::default())),
             wire_profile,
+            runtime_policy,
         }
     }
 
@@ -452,7 +469,7 @@ impl GrokCredentialCatalogService {
                     .ok_or(GrokCredentialCatalogError::NoEligibleCredential)?;
                 let loaded = self
                     .repository
-                    .load(account_id, account.revision())
+                    .load_session(account_id, account.revision())
                     .await
                     .map_err(|_| GrokCredentialCatalogError::Store)?;
                 let scope = GrokCatalogScope::for_account(&loaded.account)
@@ -468,11 +485,18 @@ impl GrokCredentialCatalogService {
         {
             let loaded = match pinned_candidate {
                 Some(loaded) => loaded,
-                None => self
-                    .repository
-                    .load_current(account_id)
-                    .await
-                    .map_err(|_| GrokCredentialCatalogError::Store)?,
+                None => {
+                    let account = self
+                        .repository
+                        .account_by_id(account_id)
+                        .await
+                        .map_err(|_| GrokCredentialCatalogError::Store)?
+                        .ok_or(GrokCredentialCatalogError::NoEligibleCredential)?;
+                    self.repository
+                        .load_session(account_id, account.revision())
+                        .await
+                        .map_err(|_| GrokCredentialCatalogError::Store)?
+                }
             };
             candidates.push(loaded);
         }
@@ -561,7 +585,7 @@ impl GrokCredentialCatalogService {
     async fn refresh_scope_catalog(
         &self,
         scope: GrokCatalogScope,
-        candidates: Vec<LoadedGrokCredential>,
+        candidates: Vec<LoadedGrokRuntimeCredential>,
     ) -> Result<GrokPlanCatalog, GrokCredentialCatalogError> {
         let fetched = self.fetch_scope_catalog(scope.clone(), candidates).await?;
         let catalog = GrokPlanCatalog::new(scope, Utc::now(), fetched.seed);
@@ -575,15 +599,21 @@ impl GrokCredentialCatalogService {
     async fn fetch_scope_catalog(
         &self,
         scope: GrokCatalogScope,
-        candidates: Vec<LoadedGrokCredential>,
+        candidates: Vec<LoadedGrokRuntimeCredential>,
     ) -> Result<FetchedCredentialCatalog, GrokCredentialCatalogError> {
         let mut last_error = None;
+        let profile = XaiWireProfileState::new(
+            self.wire_profile
+                .resolve_global_request_profile(self.runtime_policy.as_ref())
+                .await
+                .map_err(GrokCredentialCatalogError::Profile)?,
+        );
         for candidate in candidates.into_iter().take(MAX_CATALOG_FETCH_ATTEMPTS) {
             match fetch_candidate_catalog(
                 Arc::clone(&self.client),
                 scope.clone(),
                 candidate,
-                self.wire_profile.clone(),
+                profile.clone(),
             )
             .await
             {
@@ -625,9 +655,10 @@ struct FetchedCredentialCatalog {
 }
 
 fn catalog_candidates_by_scope(
-    candidates: Vec<LoadedGrokCredential>,
-) -> Result<BTreeMap<GrokCatalogScope, Vec<LoadedGrokCredential>>, GrokCredentialCatalogError> {
-    let mut groups = BTreeMap::<GrokCatalogScope, Vec<LoadedGrokCredential>>::new();
+    candidates: Vec<LoadedGrokRuntimeCredential>,
+) -> Result<BTreeMap<GrokCatalogScope, Vec<LoadedGrokRuntimeCredential>>, GrokCredentialCatalogError>
+{
+    let mut groups = BTreeMap::<GrokCatalogScope, Vec<LoadedGrokRuntimeCredential>>::new();
     for candidate in candidates.into_iter().filter(eligible_catalog_candidate) {
         let scope = GrokCatalogScope::for_account(&candidate.account)
             .map_err(|_| GrokCredentialCatalogError::InvalidCredentialData)?;
@@ -642,13 +673,14 @@ fn catalog_candidates_by_scope(
     Ok(groups)
 }
 
-fn eligible_catalog_candidate(candidate: &LoadedGrokCredential) -> bool {
+fn eligible_catalog_candidate(candidate: &LoadedGrokRuntimeCredential) -> bool {
     let account = &candidate.account;
     let now = SystemTime::now();
     account.enabled()
-        && account
-            .access_token_expires_at()
-            .is_some_and(|expires_at| expires_at > now)
+        && (candidate.api_base_url.is_some()
+            || account
+                .access_token_expires_at()
+                .is_some_and(|expires_at| expires_at > now))
         && candidate
             .refresh_token_expires_at
             .is_none_or(|expires_at| expires_at > Utc::now())
@@ -661,22 +693,26 @@ fn eligible_catalog_candidate(candidate: &LoadedGrokCredential) -> bool {
 async fn fetch_candidate_catalog(
     client: Arc<GrokModelCatalogClient>,
     scope: GrokCatalogScope,
-    candidate: LoadedGrokCredential,
+    candidate: LoadedGrokRuntimeCredential,
     wire_profile: XaiWireProfileState,
 ) -> Result<FetchedCredentialCatalog, GrokCredentialCatalogError> {
-    let upstream_user_id = candidate
-        .account
-        .upstream_user_id()
-        .ok_or(GrokCredentialCatalogError::InvalidCredentialData)?;
-    let session = GrokModelCatalogSession::new(
-        candidate.access_token,
-        SecretValue::new(upstream_user_id),
-        candidate
+    let session = if let Some(base_url) = candidate.api_base_url {
+        GrokModelCatalogSession::api_key(candidate.access_token, base_url, wire_profile)
+    } else {
+        let upstream_user_id = candidate
             .account
-            .email()
-            .map(|value| SecretValue::new(value.to_owned())),
-        wire_profile,
-    )
+            .upstream_user_id()
+            .ok_or(GrokCredentialCatalogError::InvalidCredentialData)?;
+        GrokModelCatalogSession::new(
+            candidate.access_token,
+            SecretValue::new(upstream_user_id),
+            candidate
+                .account
+                .email()
+                .map(|value| SecretValue::new(value.to_owned())),
+            wire_profile,
+        )
+    }
     .map_err(|_| GrokCredentialCatalogError::InvalidCredentialData)?
     .with_outbound_proxy(candidate.account.outbound_proxy().cloned());
     let snapshot = client
@@ -695,7 +731,11 @@ fn strict_model_union(
     fetched: &[(FetchedCredentialCatalog, BTreeSet<ProviderAccountId>)],
 ) -> Result<Vec<SourcedCatalogModel>, GrokCredentialCatalogError> {
     let mut union = BTreeMap::<String, SourcedCatalogModel>::new();
-    for (credential, accounts) in fetched {
+    // OAuth 套餐之间仍要求一致；独立 API 目录只合并共同确认的事实
+    for (credential, accounts) in fetched
+        .iter()
+        .filter(|(catalog, _)| catalog.scope.as_str().starts_with("plan:"))
+    {
         for model in credential.snapshot.models() {
             let slug = model.request_model().as_str().to_owned();
             match union.entry(slug) {
@@ -707,6 +747,23 @@ fn strict_model_union(
                     if existing != model {
                         return Err(GrokCredentialCatalogError::ConflictingModelFacts);
                     }
+                    sources.extend(accounts.iter().cloned());
+                }
+            }
+        }
+    }
+    for (credential, accounts) in fetched
+        .iter()
+        .filter(|(catalog, _)| !catalog.scope.as_str().starts_with("plan:"))
+    {
+        for model in credential.snapshot.models() {
+            match union.entry(model.request_model().as_str().to_owned()) {
+                Entry::Vacant(entry) => {
+                    entry.insert((model.clone(), accounts.clone()));
+                }
+                Entry::Occupied(mut entry) => {
+                    let (existing, sources) = entry.get_mut();
+                    existing.merge_independent_catalog(model);
                     sources.extend(accounts.iter().cloned());
                 }
             }

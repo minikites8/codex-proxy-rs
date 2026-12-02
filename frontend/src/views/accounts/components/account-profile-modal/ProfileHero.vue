@@ -7,7 +7,7 @@ import { computed, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
 import { accountProfileAvatarUrl } from '@/api'
-import AccountPlanBadge from '@/components/account/AccountPlanBadge.vue'
+import AccountPlanBadge from '@/components/account-plan-badge/index.vue'
 import { stablePresetVisualToneClass } from '@/utils/color'
 
 const props = defineProps<{
@@ -77,7 +77,7 @@ watch(
           class="mt-1.5 grid min-w-0 gap-0.5 text-z-xs font-semibold text-z-text-secondary"
         >
           <span v-if="username" class="truncate">{{ username }}</span>
-          <span v-if="accountIdentity" class="truncate" :title="accountIdentity">{{ accountIdentity }}</span>
+          <span v-if="accountIdentity" class="truncate">{{ accountIdentity }}</span>
         </div>
       </div>
     </div>

@@ -263,6 +263,8 @@ pub(crate) fn usage_list_record_view(
         upstream_status_code: record.upstream_status_code,
         error_code: record.error_code,
         error_message: record.error_message,
+        upstream_error_message: record.upstream_error_message,
+        retry_after_ms: record.retry_after_ms,
         error_kind: record.error_kind,
         websocket_close_code: record.websocket_close_code,
         continuation_unavailable_reason: record.continuation_unavailable_reason,
@@ -276,6 +278,7 @@ pub(crate) fn usage_list_record_view(
         account_id: record.provider_account_ref,
         account_email: record.provider_account_email,
         account_name: record.provider_account_name,
+        platform_icon: record.platform_icon,
         account_notes: record.provider_account_notes,
         account_plan_type: record.provider_account_plan_type,
         account_plan_type_display: record.provider_account_plan_type_display,
@@ -940,6 +943,7 @@ pub(crate) fn dashboard_view(
                 .email
                 .clone()
                 .unwrap_or_else(|| credential.name.clone()),
+            platform_icon: credential.platform_icon,
             notes: credential.notes,
             plan_type: credential.plan_type.clone(),
             plan_type_display: credential
@@ -1350,13 +1354,16 @@ pub(crate) fn diagnostics_view(
             .items
             .into_iter()
             .map(|item| DiagnosticItemView {
-                key: item.key,
+                providers: item.providers,
+                platform_icon: item.platform_icon,
+                account_email: item.account_email,
                 authentication_kind: item.account_authentication_kind,
-                name: if item.name == "__none__" {
+                name: if item.key == "__none__" {
                     "未知".to_owned()
                 } else {
                     item.name
                 },
+                key: item.key,
                 request_count: item.request_count,
                 account_plan_type: item.account_plan_type,
                 account_plan_type_display: item.account_plan_type_display,

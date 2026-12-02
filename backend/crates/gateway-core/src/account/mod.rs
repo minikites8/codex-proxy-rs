@@ -6,7 +6,8 @@ pub use error_protection::*;
 mod fast_mode;
 pub use fast_mode::FastMode;
 mod location;
-pub use location::{InvalidRequestLocation, OpenAiRequestCountry, RequestLocation};
+pub(crate) use location::validate_country;
+pub use location::{InvalidRequestLocation, RequestLocation};
 mod model;
 mod model_access;
 pub use model_access::{
@@ -20,6 +21,8 @@ pub use quota_settings::{
 };
 mod proxy;
 pub use proxy::{InvalidOutboundProxy, OutboundProxy};
+mod recent_requests;
+pub use recent_requests::{InvalidRecentRequestSnapshot, RecentRequestSnapshot};
 mod scheduling;
 pub mod scope;
 mod selection;
@@ -35,6 +38,6 @@ pub(crate) use selection::smart_score;
 pub use selection::*;
 pub use store::{
     AccountCatalogObservation, AccountCatalogOmissions, ProviderAccountStore, QuotaWarmupState,
-    QuotaWarmupStateUpdate, StoredAccountCatalog,
+    QuotaWarmupStateUpdate, RecentRequestStore, StoredAccountCatalog,
 };
 pub use upstream::*;

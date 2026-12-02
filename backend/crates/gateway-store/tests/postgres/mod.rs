@@ -20,8 +20,6 @@ mod analytics_buckets;
 mod analytics_reset;
 mod backup;
 mod backup_export;
-mod client_budget_buffer;
-mod client_budget_windows;
 mod client_budgets;
 mod client_keys;
 mod connection;
@@ -103,6 +101,15 @@ impl TestDatabase {
             .run(&pool)
             .await
             .expect("apply test migrations");
+        // 功能测试从统一版本基线验证递增与回滚，不依赖数据迁移累计的版本
+        sqlx::query(
+            "update runtime_settings
+             set config_revision = 1, settings_revision = 1, account_error_protection_revision = 1
+             where id = 1",
+        )
+        .execute(&pool)
+        .await
+        .expect("initialize test runtime settings revisions");
         Some(Self {
             admin,
             pool,

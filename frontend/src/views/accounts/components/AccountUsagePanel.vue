@@ -26,7 +26,7 @@ const modelUsageColumns = computed(() => (defineTableColumns<AccountModelUsage>(
     key: 'model',
     label: t('accounts.concurrency.model'),
     kind: 'text',
-    size: 'md',
+    size: 'xl',
   },
   {
     key: 'requestCountDisplay',
@@ -74,7 +74,8 @@ const modelUsageColumns = computed(() => (defineTableColumns<AccountModelUsage>(
     key: 'lastUsedAt',
     label: t('accounts.fields.lastUsed'),
     kind: 'datetime',
-    size: 'md',
+    size: 'sm',
+    fixedWidth: true,
     align: 'right',
   },
 ])))
@@ -92,32 +93,32 @@ const modelUsageColumns = computed(() => (defineTableColumns<AccountModelUsage>(
       <div class="grid gap-2 xl:min-h-0 xl:flex-1 xl:grid-rows-5">
         <div class="flex items-center justify-between rounded-lg bg-z-green-container px-3 py-2">
           <span class="text-z-sm font-bold text-z-green-on-container">{{ t('accounts.usage.input') }}</span>
-          <strong class="font-mono text-z text-z-text">
+          <strong class="font-mono text-z text-z-text" :class="{ invisible: (account.usage.inputTokens ?? 0) <= 0 }">
             {{ account.usage.inputTokensDisplay }}
           </strong>
         </div>
         <div class="flex items-center justify-between rounded-lg bg-z-orange-container px-3 py-2">
           <span class="text-z-sm font-bold text-z-orange-on-container">{{ t('accounts.usage.output') }}</span>
-          <strong class="font-mono text-z text-z-text">
+          <strong class="font-mono text-z text-z-text" :class="{ invisible: (account.usage.outputTokens ?? 0) <= 0 }">
             {{ account.usage.outputTokensDisplay }}
           </strong>
         </div>
         <div class="flex items-center justify-between rounded-lg bg-z-cyan-container px-3 py-2">
           <span class="text-z-sm font-bold text-z-cyan-on-container">{{ t('accounts.usage.cacheRead') }}</span>
-          <strong class="font-mono text-z text-z-text">
+          <strong class="font-mono text-z text-z-text" :class="{ invisible: (account.usage.cachedInputTokens ?? 0) <= 0 }">
             {{ account.usage.cachedInputTokensDisplay }}
           </strong>
         </div>
         <div class="flex items-center justify-between rounded-lg bg-z-blue-container px-3 py-2">
           <span class="text-z-sm font-bold text-z-blue-on-container">{{ t('accounts.usage.reasoning') }}</span>
-          <strong class="font-mono text-z text-z-text">
+          <strong class="font-mono text-z text-z-text" :class="{ invisible: (account.usage.reasoningOutputTokens ?? 0) <= 0 }">
             {{ account.usage.reasoningOutputTokensDisplay }}
           </strong>
         </div>
         <div class="flex items-center justify-between rounded-lg bg-z-blue-container px-3 py-2">
-          <span class="text-z-sm font-bold text-z-blue-on-container">{{ t('accounts.usage.cacheWrites') }}</span>
-          <strong class="font-mono text-z text-z-text">
-            {{ account.usage.cacheWriteInputTokensDisplay }}
+          <span class="text-z-sm font-bold text-z-blue-on-container">{{ t('accounts.usage.total') }}</span>
+          <strong class="font-mono text-z text-z-text" :class="{ invisible: (account.usage.totalTokens ?? 0) <= 0 }">
+            {{ account.usage.totalTokensDisplay }}
           </strong>
         </div>
       </div>
@@ -132,14 +133,14 @@ const modelUsageColumns = computed(() => (defineTableColumns<AccountModelUsage>(
         <div class="ml-auto flex items-baseline gap-4">
           <div v-if="hasUsageSummary" class="flex items-baseline gap-1.5 whitespace-nowrap">
             <Sigma class="size-3.5 self-center text-z-text-tertiary" :stroke-width="1.75" />
-            <span :title="t('accounts.usage.totalTokens')">
+            <span>
               <span class="sr-only">{{ t('accounts.usage.totalTokens') }}</span>
               <span class="font-mono text-z-sm font-emphasis tabular-nums text-z-text">
                 {{ account.usage.totalTokensDisplay }}
               </span>
             </span>
             <span class="mx-0.5 text-[10px] leading-none font-emphasis text-z-text-quaternary"> / </span>
-            <span :title="t('accounts.usage.totalCharge')">
+            <span>
               <span class="sr-only">{{ t('accounts.usage.totalCharges') }}</span>
               <span class="font-mono text-z-sm font-heavy tabular-nums text-z-green-text">
                 {{ totalBillingDisplay }}
@@ -164,7 +165,7 @@ const modelUsageColumns = computed(() => (defineTableColumns<AccountModelUsage>(
             </span>
           </template>
           <template #lastUsedAt="{ row }">
-            <LastUsedAtCell :value="row.lastUsedAt" :full-display="row.lastUsedAtFullDisplay" />
+            <LastUsedAtCell :value="row.lastUsedAt" />
           </template>
         </ZTable>
       </div>

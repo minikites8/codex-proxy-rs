@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { PrivacyStep } from '@/api/modules/settings/privacy'
+import type { PrivacyStep } from '@/api'
 
 import { ZIconButton, ZPopover, ZScrollbar } from '@codex-proxy/ui'
 import { CircleHelp, GripVertical, Plus, Trash2 } from '@lucide/vue'
@@ -27,13 +27,15 @@ const items = computed(() => props.steps.map((step, index) => {
       : step.selector.trim() || t('settings.privacy.steps.noFieldsSelected'))
   const scope = scopes.value.find(scope => scope.value === step.scope)?.label
   const action = actions.value.find(action => action.value === step.action)?.label
-  const effect = step.action === 'set_value'
-    ? `→ ${props.fixedValues[index] ?? '""'}`
-    : step.action === 'remove_field'
-      ? (step.pattern === null
-          ? t('settings.privacy.steps.deleteHelp')
-          : t('settings.privacy.steps.deleteAfterMatching', { value: step.pattern || t('settings.privacy.steps.noExpressionEntered') }))
-      : `→ ${step.replacement || t('settings.privacy.steps.clearMatchingContent')}`
+  const effect = step.action === 'anonymize_project'
+    ? t('settings.privacy.steps.sessionAliasEffect')
+    : step.action === 'set_value'
+      ? `→ ${props.fixedValues[index] ?? '""'}`
+      : step.action === 'remove_field'
+        ? (step.pattern === null
+            ? t('settings.privacy.steps.deleteHelp')
+            : t('settings.privacy.steps.deleteAfterMatching', { value: step.pattern || t('settings.privacy.steps.noExpressionEntered') }))
+        : `→ ${step.replacement || t('settings.privacy.steps.clearMatchingContent')}`
   return { step, field, scope, action, effect }
 }))
 
@@ -166,9 +168,9 @@ function moveWithKeyboard(index: number, offset: -1 | 1) {
                 :aria-label="t('settings.privacy.steps.step', { value: index + 1, field: item.field, scope: item.scope, action: item.action, effect: item.effect })"
                 @click="selected = index"
               >
-                <span class="truncate pr-7 text-z-sm leading-5 font-emphasis" :title="item.field">{{ item.field }}</span>
-                <span class="truncate text-z-xs leading-4" :class="selected === index ? 'text-z-primary-on-container' : 'text-z-text-secondary'" :title="`${item.scope} · ${item.action}`">{{ item.scope }} · {{ item.action }}</span>
-                <span class="truncate font-mono text-z-xs leading-4" :class="selected === index ? 'text-z-primary-on-container' : 'text-z-text-tertiary'" :title="item.effect">{{ item.effect }}</span>
+                <span class="truncate pr-7 text-z-sm leading-5 font-emphasis">{{ item.field }}</span>
+                <span class="truncate text-z-xs leading-4" :class="selected === index ? 'text-z-primary-on-container' : 'text-z-text-secondary'">{{ item.scope }} · {{ item.action }}</span>
+                <span class="truncate font-mono text-z-xs leading-4" :class="selected === index ? 'text-z-primary-on-container' : 'text-z-text-tertiary'">{{ item.effect }}</span>
               </button>
               <ZIconButton size="small" class="absolute top-1.5 right-1.5 size-6! p-0" :disabled="steps.length === 1" :aria-label="t('settings.privacy.steps.deleteStep', { value: index + 1, field: item.field })" @click="emit('remove', index)">
                 <Trash2 class="size-3.5" />
