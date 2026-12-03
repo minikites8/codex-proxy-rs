@@ -380,6 +380,7 @@ async fn codex_compatibility_omits_hosted_tools_and_encrypted_history_but_keeps_
         "input":[
             {"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]}]},
             {"type":"tool_search_output","status":"completed","execution":"client","call_id":null,"tools":[{"type":"custom","name":"apply_patch"}]},
+            {"type":"web_search_call","id":"ws_hist","status":"completed","action":{"type":"search","query":"PRIVATE_SEARCH_QUERY"}},
             {"type":"reasoning","summary":[{"type":"summary_text","text":"Plaintext context"}],"encrypted_content":"PRIVATE_ENCRYPTED_HISTORY"},
             {"role":"user","content":[{"type":"input_text","text":"Describe this image"},{"type":"input_image","image_url":"https://example.com/image.png"}]}
         ]
@@ -413,6 +414,7 @@ async fn codex_compatibility_omits_hosted_tools_and_encrypted_history_but_keeps_
     assert!(body.get("service_tier").is_none());
     let encoded = body.to_string();
     assert!(encoded.contains("Hosted tools unavailable"));
+    assert!(encoded.contains("Historical hosted tool items were omitted"));
     assert!(encoded.contains("exec_command"));
     assert!(encoded.contains("functions.read_file"));
     assert!(encoded.contains("apply_patch"));
@@ -423,11 +425,12 @@ async fn codex_compatibility_omits_hosted_tools_and_encrypted_history_but_keeps_
             .iter()
             .all(|item| !matches!(
                 item["type"].as_str(),
-                Some("additional_tools" | "tool_search_output")
+                Some("additional_tools" | "tool_search_output" | "web_search_call")
             ))
     );
     assert!(encoded.contains("Plaintext context"));
     assert!(!encoded.contains("PRIVATE_ENCRYPTED_HISTORY"));
+    assert!(!encoded.contains("PRIVATE_SEARCH_QUERY"));
     assert!(body["input"].as_array().unwrap().iter().any(|item| {
         item["content"].as_array().is_some_and(|parts| {
             parts.iter().any(|part| {

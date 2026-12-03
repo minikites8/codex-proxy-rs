@@ -135,6 +135,10 @@ pub(crate) async fn stream_with_config(
     cancellation: CancellationToken,
 ) -> Result<ProviderStream, gateway_core::error::ProviderError> {
     let kind = account.provider().clone();
+    let model = source
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("model");
     let provider = provider_bps::initialize(config, ports).unwrap().core;
     let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object(protocol, source.as_object().unwrap().clone()).unwrap(),
@@ -152,7 +156,7 @@ pub(crate) async fn stream_with_config(
         vec![kind.clone()],
         vec![ProviderModel::new(
             kind,
-            UpstreamModelId::new("model").unwrap(),
+            UpstreamModelId::new(model).unwrap(),
             ModelCapabilities::new(BTreeSet::from([OperationKind::Generate]), None)
                 .with_feature(
                     gateway_core::operation::Feature::Tools,
@@ -172,7 +176,7 @@ pub(crate) async fn stream_with_config(
     .unwrap();
     let plan = snapshot
         .plan(
-            &PublicModelId::new("model").unwrap(),
+            &PublicModelId::new(model).unwrap(),
             &operation,
             scope.clone(),
             &RoutingContext::default(),
@@ -370,13 +374,20 @@ async fn rejected_native_tool_batch_retains_usage_without_exposing_calls() {
 
 #[tokio::test]
 async fn complete_terminal_usage_uses_only_frozen_bps_model_price() {
-    let terminal = json!({"type":"response.completed","response":{"id":"resp_cost","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}});
+    let terminal = json!({"type":"response.completed","response":{"id":"resp_cost","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":2,"input_tokens_details":{"cached_tokens":4}}}});
     let body = format!("data: {terminal}");
-    let server = server(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")).await;
-    let prices=serde_json::from_value(json!({"bps":{"model":{"multiplierBps":10000,"bands":{"standard":{"input":"1","output":"2","cacheRead":"0.5","cacheWrite":"1"}}}}})).unwrap();
+    let server =
+        server(ResponseTemplate::new(200).set_body_raw(body.as_str(), "text/event-stream")).await;
+    let prices = serde_json::from_value(json!({"bps":{"model":{"multiplierBps":10000,"bands":{"standard":{"input":"1","output":"2","cacheRead":"0.5","cacheWrite":"1"}}}}})).unwrap();
     let mut priced = stream_with_pricing(&server, "openai", prices).await;
     let event = priced.next().await.unwrap().unwrap();
-    assert!(event.canonical_facts().iter().any(|fact|matches!(fact,gateway_core::event::GatewayEvent::CalculatedCost(cost) if cost.total().amount().canonical()=="0.000014")));
+    assert!(event.canonical_facts().iter().any(|fact| {
+        matches!(
+            fact,
+            gateway_core::event::GatewayEvent::CalculatedCost(cost)
+                if cost.total().amount().canonical() == "0.000012"
+        )
+    }));
     let mut unpriced = stream(&server, "openai").await;
     let event = unpriced.next().await.unwrap().unwrap();
     assert!(
@@ -385,6 +396,77 @@ async fn complete_terminal_usage_uses_only_frozen_bps_model_price() {
             .iter()
             .any(|fact| matches!(fact, gateway_core::event::GatewayEvent::CalculatedCost(_)))
     );
+
+    let builtin_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/basispoints/api/responses/access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"allowed":true,"model_catalog":{"models":[{"id":"gpt-6.2-sol"}]}}),
+        ))
+        .mount(&builtin_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/basispoints/api/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body.as_str(), "text/event-stream"))
+        .mount(&builtin_server)
+        .await;
+    let accounts = Arc::new(crate::support::MemoryProviderAccountStore::default());
+    let kind = ProviderKind::new("bps").unwrap();
+    let account = ProviderAccount::new(
+        ProviderAccountId::new("acct_bps_builtin").unwrap(),
+        kind,
+        "test".into(),
+        Some("user-test".into()),
+        "oauth".into(),
+        CredentialRevision::new(1).unwrap(),
+        None,
+    )
+    .with_profile(None, Some("workspace-test".into()), None)
+    .with_account_facts(
+        true,
+        gateway_core::account::CredentialState::Ready,
+        gateway_core::account::QuotaState::unknown(),
+        None,
+        None,
+    );
+    accounts
+        .create_account(NewProviderAccount {
+            account: account.clone(),
+            model_access: None,
+            credential: PlaintextCredential::new(
+                json!({
+                    "client_id": "app_fnr0pYvVwwFDocDumLG3H2Bp",
+                    "access_token": crate::credential::token("app_fnr0pYvVwwFDocDumLG3H2Bp")
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        })
+        .await
+        .unwrap();
+    let mut builtin = stream_with_source(
+        &builtin_server,
+        "openai",
+        crate::support::ports_with(accounts),
+        account,
+        json!({"model":"gpt-6.2-sol","input":"hello"}),
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_bps_builtin").unwrap(),
+            ClientApiKeyId::new("key_bps_builtin").unwrap(),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let event = builtin.next().await.unwrap().unwrap();
+    assert!(event.canonical_facts().iter().any(|fact| {
+        matches!(
+            fact,
+            gateway_core::event::GatewayEvent::CalculatedCost(cost)
+                if cost.total().amount().canonical() == "0.0000324"
+        )
+    }));
 }
 
 #[tokio::test]

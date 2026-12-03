@@ -503,8 +503,21 @@ async fn disabled_account_diagnostic_does_not_persist_passive_quota() {
 }
 
 #[tokio::test]
-async fn local_rolling_usage_is_independent_of_shared_quota_and_survives_all_read_paths() {
+async fn codex_windows_are_account_wide_without_synthetic_rolling_window() {
+    use gateway_admin::model::provider_credentials::QuotaLocalUsageAttribution;
+
     let server = MockServer::start().await;
+    let mut payload = usage();
+    payload["additional_rate_limits"] = json!([{
+        "metered_feature": "spark",
+        "rate_limit": {
+            "allowed": true,
+            "limit_reached": false,
+            "primary_window": {"used_percent": 10, "limit_window_seconds": 18000, "reset_at": 2_100_018_000},
+            "secondary_window": {}
+        }
+    }]);
+    mount(&server, payload).await;
     let (provider, accounts, account) = fixture(&server).await;
     let local = gateway_admin::model::accounts::AccountUsage {
         account_id: account.id().as_str().to_owned(),
@@ -526,31 +539,57 @@ async fn local_rolling_usage_is_independent_of_shared_quota_and_survives_all_rea
         request_buckets: Vec::new(),
         models: Vec::new(),
     };
-    for refresh in [false, true, false] {
-        if refresh {
-            mount(&server, usage()).await;
-        }
-        let quota = provider
-            .quota(ProviderQuotaRequest {
-                account_id: account.id().clone(),
-                refresh,
-                rolling_usage: Some(local.clone()),
-            })
-            .await
-            .unwrap();
-        let (window, _) = quota.usage_window().unwrap();
-        assert_eq!(window.local_usage.as_ref(), Some(&local));
-        assert_eq!(window.window_seconds, Some(86_400));
-        assert!(window.used_percent.is_none());
-        assert!(window.reset_at.is_none());
-        assert!(
-            quota
-                .windows
-                .iter()
-                .filter(|window| window.limit_id.is_some())
-                .all(|window| window.local_usage.is_none())
-        );
-    }
+    let refreshed = provider
+        .quota(ProviderQuotaRequest {
+            account_id: account.id().clone(),
+            refresh: true,
+            rolling_usage: Some(local.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(refreshed.windows.len(), 3);
+    let five_hour = refreshed
+        .windows
+        .iter()
+        .find(|window| window.key == "codex_5h")
+        .unwrap();
+    assert_eq!(five_hour.group, "shortTerm");
+    assert_eq!(five_hour.label, "5小时额度");
+    assert_eq!(
+        five_hour.local_usage_attribution,
+        QuotaLocalUsageAttribution::AccountWide
+    );
+    assert!(five_hour.local_usage.is_none());
+
+    let weekly = refreshed
+        .windows
+        .iter()
+        .find(|window| window.key == "codex_7d")
+        .unwrap();
+    assert_eq!(weekly.group, "shortTerm");
+    assert_eq!(weekly.label, "周额度");
+    assert_eq!(
+        weekly.local_usage_attribution,
+        QuotaLocalUsageAttribution::AccountWide
+    );
+    assert!(weekly.local_usage.is_none());
+
+    let spark = refreshed
+        .windows
+        .iter()
+        .find(|window| window.key == "spark_5h")
+        .unwrap();
+    assert_eq!(
+        spark.local_usage_attribution,
+        QuotaLocalUsageAttribution::Unavailable
+    );
+    assert!(
+        refreshed
+            .windows
+            .iter()
+            .all(|window| window.key != "local-rolling-24h")
+    );
+
     let current = accounts.get_account(account.id()).await.unwrap().unwrap();
     let record = crate::support::account_record(&current);
     let quotas = provider
@@ -559,25 +598,17 @@ async fn local_rolling_usage_is_independent_of_shared_quota_and_survives_all_rea
             rolling_usage: Some(&local),
         }])
         .await;
-    assert_eq!(
-        quotas[0]
-            .as_ref()
-            .unwrap()
-            .usage_window()
-            .unwrap()
-            .0
-            .local_usage
-            .as_ref(),
-        Some(&local)
+    let batch = quotas[0].as_ref().unwrap();
+    assert_eq!(batch.windows.len(), 3);
+    assert!(
+        batch
+            .windows
+            .iter()
+            .filter(|window| window.limit_id.as_deref() == Some("codex"))
+            .all(|window| {
+                window.local_usage_attribution == QuotaLocalUsageAttribution::AccountWide
+                    && window.local_usage.is_none()
+            })
     );
-    let missing = provider
-        .quota(ProviderQuotaRequest {
-            account_id: account.id().clone(),
-            refresh: false,
-            rolling_usage: None,
-        })
-        .await
-        .unwrap();
-    assert!(missing.usage_window().is_none());
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

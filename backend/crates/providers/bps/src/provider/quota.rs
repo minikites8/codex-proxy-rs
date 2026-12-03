@@ -121,7 +121,6 @@ impl BpsProvider {
                 if result.plan_type.is_none() {
                     result.plan_type = account.plan_type.clone();
                 }
-                attach_rolling_usage(&mut result, request.rolling_usage.cloned());
                 Ok(result)
             })
             .collect()
@@ -444,34 +443,43 @@ fn project(document: &Map<String, Value>, observed_at: Option<SystemTime>) -> Pr
             ] {
                 if let Some(window) = limit.get(role).and_then(Value::as_object) {
                     let seconds = window.get("limit_window_seconds").and_then(Value::as_u64);
+                    let used = window.get("used_percent").and_then(Value::as_f64);
+                    let reset_at = window
+                        .get("reset_at")
+                        .and_then(Value::as_i64)
+                        .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0));
+                    // 账号被拒绝不表示每个独立窗口都已耗尽，否则展示和恢复时间会误用其他窗口
+                    let limit_reached = used.is_some_and(|value| value >= 100.0);
+                    if window_role == ProviderQuotaWindowRole::Secondary
+                        && seconds.is_none()
+                        && reset_at.is_none()
+                        && !used.is_some_and(|value| value > 0.0)
+                        && !limit_reached
+                    {
+                        continue;
+                    }
                     let key = match seconds {
-                        Some(18000) => format!("{id}_5h"),
-                        Some(604800) => format!("{id}_7d"),
+                        Some(18_000) => format!("{id}_5h"),
+                        Some(604_800) => format!("{id}_7d"),
                         _ => format!("{id}_{role}"),
                     };
-                    let used = window.get("used_percent").and_then(Value::as_f64);
                     quota.windows.push(ProviderQuotaWindow {
                         key,
-                        group: id.clone(),
-                        label: format!(
-                            "{id} {}",
-                            seconds.map_or_else(
-                                || role.to_owned(),
-                                |seconds| format!("{}h", seconds / 3600)
-                            )
-                        ),
+                        group: quota_group(seconds).to_owned(),
+                        label: quota_window_label(seconds, window_role),
                         limit_id: Some(id.clone()),
                         limit_name: None,
                         role: Some(window_role),
-                        local_usage_attribution: QuotaLocalUsageAttribution::Unavailable,
+                        // 与 OpenAI 一致，通用 codex 窗口归属整号本地用量，附加模型限额保留未知
+                        local_usage_attribution: if id == "codex" {
+                            QuotaLocalUsageAttribution::AccountWide
+                        } else {
+                            QuotaLocalUsageAttribution::Unavailable
+                        },
                         window_seconds: seconds,
                         used_percent: used,
-                        reset_at: window
-                            .get("reset_at")
-                            .and_then(Value::as_i64)
-                            .and_then(|timestamp| DateTime::from_timestamp(timestamp, 0)),
-                        // 账号被拒绝不表示每个独立窗口都已耗尽，否则展示和恢复时间会误用其他窗口
-                        limit_reached: used.is_some_and(|value| value >= 100.0),
+                        reset_at,
+                        limit_reached,
                         local_usage: None,
                         provider_data: None,
                         upstream: None,
@@ -485,6 +493,52 @@ fn project(document: &Map<String, Value>, observed_at: Option<SystemTime>) -> Pr
         .iter()
         .any(|window| window.limit_id.as_deref() == Some("codex") && window.limit_reached);
     quota
+}
+
+const fn quota_group(window_seconds: Option<u64>) -> &'static str {
+    match window_seconds {
+        Some(seconds) if is_short_term_or_weekly(seconds) => "shortTerm",
+        Some(seconds) if is_monthly(seconds) => "monthly",
+        _ => "other",
+    }
+}
+
+fn quota_window_label(window_seconds: Option<u64>, role: ProviderQuotaWindowRole) -> String {
+    match window_seconds {
+        Some(seconds) if is_five_hour(seconds) => "5小时额度".to_owned(),
+        Some(seconds) if is_weekly(seconds) => "周额度".to_owned(),
+        Some(seconds) if is_monthly(seconds) => "月额度".to_owned(),
+        Some(seconds) if seconds > 0 => {
+            if seconds % 86_400 == 0 {
+                format!("{}日额度", seconds / 86_400)
+            } else if seconds % 3_600 == 0 {
+                format!("{}小时额度", seconds / 3_600)
+            } else {
+                format!("{}分钟额度", seconds.div_ceil(60))
+            }
+        }
+        _ => match role {
+            ProviderQuotaWindowRole::Primary => "主额度".to_owned(),
+            ProviderQuotaWindowRole::Secondary => "次级额度".to_owned(),
+            ProviderQuotaWindowRole::Monthly => "月额度".to_owned(),
+        },
+    }
+}
+
+const fn is_five_hour(seconds: u64) -> bool {
+    seconds >= 17_100 && seconds <= 18_900
+}
+
+const fn is_weekly(seconds: u64) -> bool {
+    seconds >= 574_560 && seconds <= 635_040
+}
+
+const fn is_short_term_or_weekly(seconds: u64) -> bool {
+    is_five_hour(seconds) || is_weekly(seconds)
+}
+
+const fn is_monthly(seconds: u64) -> bool {
+    seconds >= 2_419_200 && seconds <= 2_678_400
 }
 
 // 恢复拒绝必须使用本次完整窗口，不得由合并遗留字段制造明确放行
@@ -504,28 +558,4 @@ fn complete_allowed(document: &Map<String, Value>) -> bool {
                 .and_then(Value::as_f64)
                 .is_some_and(|used| (0.0..100.0).contains(&used))
         })
-}
-
-// 本地滚动统计与 WHAM 的共享配额独立，不以本地 Token 推算配额比例
-pub(crate) fn attach_rolling_usage(
-    quota: &mut ProviderQuota,
-    usage: Option<gateway_admin::model::accounts::AccountUsage>,
-) {
-    let Some(usage) = usage else { return };
-    quota.windows.push(ProviderQuotaWindow {
-        key: "local-rolling-24h".to_owned(),
-        group: "shortTerm".to_owned(),
-        label: "日用量".to_owned(),
-        limit_id: None,
-        limit_name: None,
-        role: None,
-        local_usage_attribution: QuotaLocalUsageAttribution::AccountWide,
-        window_seconds: Some(86_400),
-        used_percent: None,
-        reset_at: None,
-        limit_reached: false,
-        local_usage: Some(usage),
-        provider_data: None,
-        upstream: None,
-    });
 }

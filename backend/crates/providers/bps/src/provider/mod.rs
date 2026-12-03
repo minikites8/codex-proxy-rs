@@ -10,6 +10,5 @@ mod selection;
 mod stream;
 mod workers;
 
-pub(crate) use quota::attach_rolling_usage;
 pub(crate) use selection::BpsProvider;
 pub(crate) use workers::contributions;

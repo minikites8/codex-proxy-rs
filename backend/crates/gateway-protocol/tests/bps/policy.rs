@@ -46,6 +46,60 @@ fn hosted_tools_are_omitted_only_when_opted_in_and_auto() {
             .contains("Hosted tools unavailable")
     );
 }
+
+#[test]
+fn hosted_tool_history_items_are_omitted_when_opted_in_without_leaking_payloads() {
+    let source = json!({
+        "tool_choice": "none",
+        "input": [
+            {"role": "user", "content": "search and analyze"},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": "PRIVATE_QUERY"}},
+            {"type": "file_search_call", "id": "fs_1", "status": "completed", "queries": ["PRIVATE_FILE_QUERY"]},
+            {"type": "code_interpreter_call", "id": "ci_1", "status": "completed", "code": "PRIVATE_CODE"},
+            {"type": "image_generation_call", "id": "ig_1", "status": "completed", "result": "PRIVATE_BASE64_IMAGE"},
+            {"type": "tool_search_call", "id": "ts_1", "status": "completed", "arguments": {"query": "PRIVATE_TOOL_SEARCH"}},
+            {"type": "computer_call", "id": "comp_1", "call_id": "call_comp_1", "action": {"type": "screenshot"}},
+            {"type": "computer_call_output", "call_id": "call_comp_1", "output": {"type": "computer_screenshot", "image_url": "https://example.com/PRIVATE_SCREEN.png"}},
+            {"type": "mcp_list_tools", "id": "mcp_list_1", "server_label": "PRIVATE_MCP"},
+            {"type": "mcp_call", "id": "mcp_call_1", "name": "lookup", "arguments": "PRIVATE_MCP_ARGS"},
+            {"type": "mcp_approval_request", "id": "mcp_req_1", "name": "lookup", "arguments": "PRIVATE_MCP_REQ"},
+            {"type": "mcp_approval_response", "approval_request_id": "mcp_req_1", "approve": true},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "synthesized answer"}]},
+            {"role": "user", "content": "continue from synthesized answer"}
+        ]
+    });
+    assert!(prepare(source.clone(), BpsRequestPolicy::default()).is_err());
+    let policy = BpsRequestPolicy {
+        omit_unsupported_hosted_tools: true,
+        ..Default::default()
+    };
+    let prepared = prepare(source, policy).unwrap();
+    let wire = prepared.body().to_string();
+    assert!(wire.contains("Historical hosted tool items were omitted"));
+    assert!(wire.contains("web_search_call"));
+    assert!(wire.contains("synthesized answer"));
+    assert!(wire.contains("continue from synthesized answer"));
+    for secret in [
+        "PRIVATE_QUERY",
+        "PRIVATE_FILE_QUERY",
+        "PRIVATE_CODE",
+        "PRIVATE_BASE64_IMAGE",
+        "PRIVATE_TOOL_SEARCH",
+        "PRIVATE_SCREEN",
+        "PRIVATE_MCP",
+    ] {
+        assert!(!wire.contains(secret), "leaked {secret}");
+    }
+
+    for invalid in [
+        json!({"input": [{"type": "web_search_call", "action": {"query": "PRIVATE_ONLY"}}]}),
+        json!({"input": [{"role": "user", "content": "click"}, {"type": "computer_call", "id": "c1", "call_id": "call_c1"}, {"type": "computer_call_output", "call_id": "call_c1", "output": "PRIVATE_TAIL"}]}),
+        json!({"input": [{"role": "user", "content": "approve"}, {"type": "mcp_approval_request", "id": "m1"}, {"type": "mcp_approval_response", "approval_request_id": "m1", "reason": "PRIVATE_APPROVAL"}]}),
+    ] {
+        let error = prepare(invalid, policy).unwrap_err();
+        assert!(!error.to_string().contains("PRIVATE"));
+    }
+}
 #[test]
 fn omitted_images_keep_text_and_tool_pairing_without_scanning_arguments() {
     let secret = "data:image/png;base64,PRIVATE_IMAGE";

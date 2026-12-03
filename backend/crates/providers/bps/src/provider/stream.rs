@@ -399,7 +399,9 @@ impl Canonical {
                     | "response.failed"
                     | "response.cancelled"
                     | "error"
-            ) && let Some(cost) = crate::billing::calculate(&usage, self.pricing.as_ref())
+            ) && let Some(billable) = billable_response_usage(&event)
+                && let Some(cost) =
+                    crate::billing::calculate(&self.model, &billable, self.pricing.as_ref())
             {
                 facts.push(GatewayEvent::CalculatedCost(cost.calculated_cost()));
             }
@@ -551,6 +553,9 @@ async fn read_error_body(
 
 // 用量是独立的结算事实，失败终态缺少响应 ID 时也必须保留
 fn response_usage(event: &Value) -> Option<Usage> {
+    if let Some(usage) = billable_response_usage(event) {
+        return Some(usage);
+    }
     let raw = event
         .pointer("/response/usage")
         .or_else(|| event.get("usage"))?
@@ -573,6 +578,24 @@ fn response_usage(event: &Value) -> Option<Usage> {
             .and_then(Value::as_u64),
         total_tokens: raw.get("total_tokens").and_then(Value::as_u64),
         ..Usage::new()
+    })
+}
+
+fn billable_response_usage(event: &Value) -> Option<Usage> {
+    let target = event.get("response").unwrap_or(event);
+    let usage = gateway_protocol::openai::events::extract_usage(target)?;
+    if !gateway_protocol::openai::events::billable_usage_is_complete(target, usage) {
+        return None;
+    }
+    Some(Usage {
+        input_tokens: Some(usage.input_tokens),
+        output_tokens: Some(usage.output_tokens),
+        cached_input_tokens: Some(usage.cached_input_tokens),
+        cache_write_input_tokens: Some(usage.cache_write_input_tokens),
+        reasoning_output_tokens: Some(usage.reasoning_output_tokens),
+        image_input_tokens: Some(usage.image_input_tokens),
+        image_output_tokens: Some(usage.image_output_tokens),
+        total_tokens: Some(usage.total_tokens),
     })
 }
 

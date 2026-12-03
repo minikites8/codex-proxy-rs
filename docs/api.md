@@ -877,7 +877,7 @@ Responses Lite 的 `input[].additional_tools` 和 `input[].tool_search_output` �
 
 兼容策略均默认关闭，可在 [BPS 连接配置](../deploy/README.md#bps-连接) 设置全局默认值，或通过账号连接设置逐项覆盖：
 
-- `omit_unsupported_hosted_tools`：自动工具选择时省略不支持的托管工具声明，并提示模型能力限制；强制工具选择仍拒绝
+- `omit_unsupported_hosted_tools`：自动工具选择时省略不支持的托管工具声明，并省略对话历史中已完成的托管工具调用记录，同时提示模型能力限制；强制工具选择或未完成的托管工具续接仍拒绝
 - `omit_images_when_disabled`：仅当图片输入关闭时，把图片替换为明确占位，保留文字及工具结果配对；未开启时拒绝图片
 - `ignore_encrypted_history`：以明确占位替换加密历史和加密 `agent_message`，保留可读取的明文上下文；密文任务本身不会恢复
 
@@ -886,12 +886,11 @@ Responses Lite 的 `input[].additional_tools` 和 `input[].tool_search_output` �
 生成请求明确返回 401 时将对应凭据版本标为过期，需要手工刷新或重新授权
 403、WS `request_rejected` 或流内明确的权限拒绝将账号冷却 6 小时，保留凭据；429 沿用限流冷却，不把工具转换失败记为账号失败
 Refresh Token 交换结果不明确时停止自动复用该 Token，需要重新授权
-BPS 不套用同名 Codex 模型单价，只有显式配置单价且计量完整时计算费用，否则保持未知
+BPS 对齐 OpenAI 文本模型的内置参考价（支持标准与超过 272K 输入的长上下文两档，可通过 models.dev 的 OpenAI 价目同步或管理端单价覆盖），计量完整时估算费用，未知型号或图片单独计价保持未知
 
 套餐从 Access Token 的 `https://api.openai.com/auth` 对象中提取 `chatgpt_plan_type`；缺失时读取同一账号、用户的 ID Token 声明
 额度刷新查询 ChatGPT WHAM，生成响应中的额度头可补充已有快照；查询返回 401 或 403 不等同于 BPS 凭据失效
-管理端沿用通用额度窗口展示官方已用比例与重置时间；上游缺少比例、重置时间或点数余额时保留未知，不从本地 Token 用量推算剩余额度
-账号日用量采用本地最近 24 小时统计，与官方额度窗口的已用比例独立
+管理端沿用通用额度窗口展示官方已用比例、重置时间与对应窗口内的本地 Token 统计，账号详情优先按周额度窗口聚合，无可用额度窗口时回退最近 24 小时本地统计；上游缺少比例、重置时间或点数余额时保留未知，不从本地 Token 用量推算剩余额度
 
 #### 容量拒绝与重试
 

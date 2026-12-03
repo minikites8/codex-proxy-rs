@@ -1,6 +1,7 @@
 //! 显式兼容策略只替换结构化内容，不解释工具参数或伪造调用结果
 use super::{BpsProtocolError, request::message};
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 
 /// 图片输入策略；Enabled 只接受 Provider 已准备的原生图片引用
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,6 +52,15 @@ pub(super) fn normalize_input(
             "Basispoints cannot read a new encrypted agent assignment. Resend its original plaintext task.",
         ));
     }
+    // 尾部仍是客户端刚回传的托管工具动作结果时，BPS 无法继续该托管工具轮次
+    if policy.omit_unsupported_hosted_tools
+        && let Some(reason) = current
+            .and_then(|item| item.get("type"))
+            .and_then(Value::as_str)
+            .and_then(active_hosted_tool_continuation_error)
+    {
+        return Err(BpsProtocolError::new(reason));
+    }
     // 目录已由 ToolCatalog 读取，不能把 Responses Lite 的工具声明当作对话发给 BPS
     input.retain(|item| {
         !matches!(
@@ -58,6 +68,25 @@ pub(super) fn normalize_input(
             Some("additional_tools" | "tool_search_output")
         )
     });
+    let mut hosted_history = BTreeSet::new();
+    if policy.omit_unsupported_hosted_tools {
+        input.retain(|item| {
+            let Some(kind) = item.get("type").and_then(Value::as_str) else {
+                return true;
+            };
+            if is_hosted_tool_history_kind(kind) {
+                hosted_history.insert(kind.to_owned());
+                false
+            } else {
+                true
+            }
+        });
+        if !hosted_history.is_empty() && input.is_empty() {
+            return Err(BpsProtocolError::new(
+                "Basispoints request has no remaining input after omitting unsupported hosted tool history.",
+            ));
+        }
+    }
     for item in input.iter_mut() {
         let kind = item
             .get("type")
@@ -202,6 +231,15 @@ pub(super) fn normalize_input(
         *input = translated;
     }
     let mut notices = Vec::new();
+    if !hosted_history.is_empty() {
+        notices.push(message(
+            "developer",
+            &format!(
+                "Historical hosted tool items were omitted because Basispoints does not support hosted tools: {}. Preserve the remaining conversation context; do not claim to have inspected omitted raw tool records or re-run unavailable hosted tools.",
+                hosted_history.into_iter().collect::<Vec<_>>().join(", ")
+            ),
+        ));
+    }
     if images {
         notices.push(message("developer","Images in the current request and tool history were omitted because image input is disabled. Use the remaining text. Do not claim to have seen them and do not repeat image-reading, screenshot, or capture tool calls to recover omitted images. Ask for a text description when necessary."));
     }
@@ -209,6 +247,35 @@ pub(super) fn normalize_input(
         notices.push(message("developer","Encrypted history was explicitly omitted. Preserve the remaining plaintext context; do not claim to know omitted content or repeat completed tools to reconstruct it."));
     }
     Ok(notices)
+}
+
+fn is_hosted_tool_history_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "web_search_call"
+            | "file_search_call"
+            | "code_interpreter_call"
+            | "image_generation_call"
+            | "tool_search_call"
+            | "computer_call"
+            | "computer_call_output"
+            | "mcp_list_tools"
+            | "mcp_call"
+            | "mcp_approval_request"
+            | "mcp_approval_response"
+    )
+}
+
+fn active_hosted_tool_continuation_error(kind: &str) -> Option<&'static str> {
+    match kind {
+        "computer_call_output" => Some(
+            "Basispoints cannot continue an in-progress 'computer_call_output' turn because hosted tools are unavailable.",
+        ),
+        "mcp_approval_response" => Some(
+            "Basispoints cannot continue an in-progress 'mcp_approval_response' turn because hosted tools are unavailable.",
+        ),
+        _ => None,
+    }
 }
 
 pub(super) fn validate_image(

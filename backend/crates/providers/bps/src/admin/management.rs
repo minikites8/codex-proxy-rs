@@ -10,7 +10,10 @@ use chrono::Utc;
 use gateway_admin::{
     model::{
         accounts::{AccountRecord, ProviderAccountCapabilities},
-        observability::{CalculatedBillingBreakdown, DashboardWireProfile, ProviderBillingInput},
+        observability::{
+            CalculatedBillingBreakdown, CurrencyCost, DashboardWireProfile, DecimalAmount,
+            ProviderBillingInput,
+        },
         provider_credentials::{
             AuthorizationStarted, CompleteAuthorization, PendingAuthorizationMutation,
             PrepareCredentialImport, PrepareCredentialRefresh, PrepareCredentialRotation,
@@ -85,18 +88,77 @@ impl ProviderAdmin for BpsProvider {
     fn dashboard_wire_profile(&self) -> Option<DashboardWireProfile> {
         None
     }
+    fn supported_pricing_bands(&self) -> &'static [&'static str] {
+        crate::billing::SUPPORTED_PRICING_BANDS
+    }
+    fn pricing_catalog(&self) -> gateway_admin::model::pricing::ProviderPricingCatalog {
+        crate::billing::pricing_catalog()
+    }
+    fn pricing_source(&self) -> gateway_admin::ports::pricing::PricingCatalogSource {
+        gateway_admin::ports::pricing::PricingCatalogSource::References(
+            crate::billing::source_models(),
+        )
+    }
     fn calculated_billing(
         &self,
-        _input: &ProviderBillingInput,
+        input: &ProviderBillingInput,
     ) -> Result<Option<CalculatedBillingBreakdown>, ProviderAdminError> {
-        Ok(None)
+        if !is_default_service_tier(input.service_tier.as_deref()) {
+            return Ok(None);
+        }
+        let (Some(input_tokens), Some(output_tokens)) = (input.input_tokens, input.output_tokens)
+        else {
+            return Ok(None);
+        };
+        let usage = gateway_core::metering::Usage {
+            input_tokens: Some(input_tokens),
+            output_tokens: Some(output_tokens),
+            cached_input_tokens: Some(input.cached_input_tokens.unwrap_or_default()),
+            cache_write_input_tokens: Some(input.cache_write_input_tokens.unwrap_or_default()),
+            ..gateway_core::metering::Usage::new()
+        };
+        let Some(breakdown) = crate::billing::calculate(&input.upstream_model_id, &usage, None)
+        else {
+            return Ok(None);
+        };
+        let total_amount = currency_cost(breakdown.total_amount())?;
+        if total_amount != input.total {
+            return Ok(None);
+        }
+        Ok(Some(CalculatedBillingBreakdown {
+            // 历史总额只能核对费用拆分，不能证明当时保存过长上下文标记
+            long_context_billing_applied: false,
+            image: None,
+            custom_multiplier_bps: breakdown.custom_multiplier_bps(),
+            input_amount: currency_cost(breakdown.input_amount())?,
+            output_amount: currency_cost(breakdown.output_amount())?,
+            cache_read_amount: currency_cost(breakdown.cache_read_amount())?,
+            cache_write_amount: currency_cost(breakdown.cache_write_amount())?,
+            standard_amount: currency_cost(breakdown.standard_amount())?,
+            total_amount,
+            input_price_per_million: currency_cost(breakdown.input_price_per_million())?,
+            output_price_per_million: currency_cost(breakdown.output_price_per_million())?,
+            cache_read_price_per_million: currency_cost(breakdown.cache_read_price_per_million())?,
+            cache_write_price_per_million: currency_cost(
+                breakdown.cache_write_price_per_million(),
+            )?,
+            service_tier: breakdown.service_tier().map(str::to_owned),
+            multiplier_percent: breakdown.multiplier_percent(),
+        }))
     }
     fn evaluate_usage_pricing(
         &self,
         input: &gateway_admin::ports::provider::ProviderUsagePricingInput,
         pricing: Option<&gateway_core::metering::ModelPriceOverride>,
     ) -> Result<Option<gateway_core::metering::CalculatedCostBreakdown>, ProviderAdminError> {
-        Ok(crate::billing::calculate(&input.usage, pricing))
+        if !is_default_service_tier(input.service_tier.as_deref()) {
+            return Ok(None);
+        }
+        Ok(crate::billing::calculate(
+            &input.upstream_model_id,
+            &input.usage,
+            pricing,
+        ))
     }
     async fn prepare_import(
         &self,
@@ -205,13 +267,12 @@ impl ProviderAdmin for BpsProvider {
             .map_err(|_| BpsError::Unavailable.admin())?
             .filter(|account| account.provider() == &self.kind)
             .ok_or_else(|| BpsError::Credential.admin())?;
-        let mut quota = if request.refresh {
+        let quota = if request.refresh {
             self.refresh_quota(&account).await
         } else {
             self.read_quota(&account).await
         }
         .map_err(BpsError::admin)?;
-        crate::provider::attach_rolling_usage(&mut quota, request.rolling_usage);
         Ok(quota)
     }
     async fn read_quotas(
@@ -285,4 +346,22 @@ impl ProviderAdmin for BpsProvider {
             document: ProviderDocument::new(OpaqueProviderData::new(document)),
         })
     }
+}
+
+fn is_default_service_tier(service_tier: Option<&str>) -> bool {
+    matches!(
+        service_tier.map(str::trim),
+        None | Some("" | "default" | "standard")
+    )
+}
+
+fn currency_cost(money: gateway_core::metering::Money) -> Result<CurrencyCost, ProviderAdminError> {
+    Ok(CurrencyCost {
+        currency: money.currency().as_str().to_owned(),
+        amount: money
+            .amount()
+            .to_string()
+            .parse::<DecimalAmount>()
+            .map_err(|_| BpsError::Protocol.admin())?,
+    })
 }
