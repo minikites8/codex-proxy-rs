@@ -2,7 +2,7 @@
 
 use super::BpsProtocolError;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// 同一账号、Client Key 和会话内原始工具调用的回放材料
 #[derive(Clone, PartialEq)]
@@ -220,17 +220,28 @@ impl ToolCatalog {
         let mut client_kinds = BTreeMap::new();
         let mut native_names = BTreeMap::new();
         let mut results = BTreeSet::new();
+        let mut synthetic_seq: usize = 0;
+        let mut unpaired_synthetic = VecDeque::new();
         let mut translated = Vec::with_capacity(input.len());
         for item in input.drain(..) {
             match item.get("type").and_then(Value::as_str) {
                 Some("function_call" | "custom_tool_call") => {
-                    let id = call_id(&item)?.to_owned();
+                    let id = match call_id(&item) {
+                        Ok(id) => id.to_owned(),
+                        Err(_) => {
+                            // 跨通道历史（如 Gemini 转换）可能缺失 call_id，按顺序生成确定性 ID 保持前缀缓存稳定
+                            synthetic_seq += 1;
+                            let generated = format!("call_bps_hist_{synthetic_seq}");
+                            unpaired_synthetic.push_back(generated.clone());
+                            generated
+                        }
+                    };
                     let native = replays
                         .iter()
                         .find(|replay| same_call(&replay.client, &item))
                         .map(|replay| replay.native.clone())
                         .map(Ok)
-                        .unwrap_or_else(|| encode_call(&item))?;
+                        .unwrap_or_else(|| encode_call(&item, &id))?;
                     if let Some(name) = native.get("name").and_then(Value::as_str) {
                         native_names.insert(id.clone(), name.to_owned());
                     }
@@ -241,7 +252,10 @@ impl ToolCatalog {
                     translated.push(native);
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
-                    let id = call_id(&item)?.to_owned();
+                    let id = match call_id(&item) {
+                        Ok(id) => id.to_owned(),
+                        Err(error) => unpaired_synthetic.pop_front().ok_or(error)?,
+                    };
                     if !results.insert(id.clone()) {
                         return Err(BpsProtocolError::new(
                             "Duplicate historical tool result ID.",
@@ -269,7 +283,12 @@ impl ToolCatalog {
                     }
                     let mut item = item;
                     item["type"] = "function_call_output".into();
+                    item["call_id"] = id.clone().into();
                     item["id"] = native_item_id(item.get("id")).into();
+                    if let Some(object) = item.as_object_mut() {
+                        object.remove("tool_call_id");
+                        object.remove("tool_use_id");
+                    }
                     if matches!(
                         native_names.get(&id).map(String::as_str),
                         Some("update_plan" | "functions.update_plan")
@@ -291,6 +310,28 @@ impl ToolCatalog {
         }
         *input = translated;
         Ok(())
+    }
+
+    fn resolve_unprefixed_custom_tool(&self, summary: &str, raw_code: &str) -> Option<&Tool> {
+        let trimmed = summary.trim();
+        let candidate = trimmed
+            .strip_prefix("codex2api.custom:")
+            .or_else(|| trimmed.strip_prefix("custom/"))
+            .unwrap_or(trimmed)
+            .trim();
+        if !candidate.is_empty()
+            && let Some(tool) = self
+                .find_tool(candidate)
+                .filter(|tool| tool.kind == ToolKind::Custom)
+        {
+            return Some(tool);
+        }
+        if raw_code.trim_start().starts_with("*** Begin Patch") {
+            return self
+                .find_tool("apply_patch")
+                .filter(|tool| tool.kind == ToolKind::Custom);
+        }
+        None
     }
 
     fn find_tool(&self, name: &str) -> Option<&Tool> {
@@ -405,84 +446,102 @@ impl ToolCatalog {
                         (tool, ToolKind::Custom, payload)
                     } else {
                         let envelope = match decode_transport_code(args.get("code")) {
-                            Ok(envelope) => envelope,
+                            Ok(envelope) => Ok(envelope),
                             Err(error) => {
-                                dropped_indices.push(idx);
-                                first_dropped_error.get_or_insert(error);
-                                continue;
-                            }
-                        };
-                        let explicit_target = extract_envelope_target(&envelope);
-                        let summary_function = summary
-                            .strip_prefix("codex2api.function/")
-                            .map(str::trim)
-                            .filter(|name| !name.is_empty())
-                            .or_else(|| {
-                                let trimmed = summary.trim();
-                                (!trimmed.is_empty()
-                                    && self
-                                        .find_tool(trimmed)
-                                        .is_some_and(|tool| tool.kind == ToolKind::Function))
-                                .then_some(trimmed)
-                            });
-                        let (name, direct_function_args) = if let Some(name) =
-                            explicit_target.filter(|candidate| self.find_tool(candidate).is_some())
-                        {
-                            (name, false)
-                        } else if let Some(name) = summary_function {
-                            // 模型把函数名放在 summary、参数 JSON 直接放在 code 时无歧义承接
-                            (name, true)
-                        } else if let Some(name) = explicit_target {
-                            (name, false)
-                        } else {
-                            dropped_indices.push(idx);
-                            first_dropped_error.get_or_insert(BpsProtocolError::new(
-                                "Invalid Basispoints tool target.",
-                            ));
-                            continue;
-                        };
-                        let Some(tool) = self.find_tool(name) else {
-                            dropped_indices.push(idx);
-                            first_dropped_error.get_or_insert_with(|| {
-                                BpsProtocolError::undeclared_client_tool(name)
-                            });
-                            continue;
-                        };
-                        match tool.kind {
-                            ToolKind::Custom => {
-                                let input = envelope
-                                    .get("input")
-                                    .filter(|value| value.is_string())
-                                    .or_else(|| {
-                                        envelope.get("arguments").filter(|value| value.is_string())
-                                    })
-                                    .or_else(|| {
-                                        envelope
-                                            .pointer("/arguments/input")
-                                            .filter(|value| value.is_string())
-                                    })
-                                    .cloned()
-                                    .ok_or(BpsProtocolError::new(
-                                        "Invalid Basispoints custom tool envelope.",
-                                    ))?;
-                                (tool, ToolKind::Custom, input)
-                            }
-                            ToolKind::Function => {
-                                let arguments = if direct_function_args {
-                                    envelope
+                                // 模型省略 codex2api.custom/ 前缀直接发送原始 custom 输入（如 apply_patch 补丁）时无歧义承接
+                                if let Some(raw_code) = args
+                                    .get("code")
+                                    .and_then(Value::as_str)
+                                    .filter(|code| !code.trim().is_empty())
+                                    && let Some(tool) =
+                                        self.resolve_unprefixed_custom_tool(summary, raw_code)
+                                {
+                                    Err((tool, Value::String(raw_code.to_owned())))
                                 } else {
-                                    match extract_envelope_arguments(&envelope) {
-                                        None | Some(Value::Null) => json!({}),
-                                        Some(value) => {
-                                            parse_object_repaired(Some(value)).map_err(|_| {
-                                                BpsProtocolError::new(
-                                                    "Invalid Basispoints function arguments.",
-                                                )
-                                            })?
-                                        }
-                                    }
+                                    dropped_indices.push(idx);
+                                    first_dropped_error.get_or_insert(error);
+                                    continue;
+                                }
+                            }
+                        };
+                        match envelope {
+                            Err((tool, payload)) => (tool, ToolKind::Custom, payload),
+                            Ok(envelope) => {
+                                let explicit_target = extract_envelope_target(&envelope);
+                                let summary_function = summary
+                                    .strip_prefix("codex2api.function/")
+                                    .map(str::trim)
+                                    .filter(|name| !name.is_empty())
+                                    .or_else(|| {
+                                        let trimmed = summary.trim();
+                                        (!trimmed.is_empty()
+                                            && self.find_tool(trimmed).is_some_and(|tool| {
+                                                tool.kind == ToolKind::Function
+                                            }))
+                                        .then_some(trimmed)
+                                    });
+                                let (name, direct_function_args) = if let Some(name) =
+                                    explicit_target
+                                        .filter(|candidate| self.find_tool(candidate).is_some())
+                                {
+                                    (name, false)
+                                } else if let Some(name) = summary_function {
+                                    // 模型把函数名放在 summary、参数 JSON 直接放在 code 时无歧义承接
+                                    (name, true)
+                                } else if let Some(name) = explicit_target {
+                                    (name, false)
+                                } else {
+                                    dropped_indices.push(idx);
+                                    first_dropped_error.get_or_insert(BpsProtocolError::new(
+                                        "Invalid Basispoints tool target.",
+                                    ));
+                                    continue;
                                 };
-                                (tool, ToolKind::Function, arguments)
+                                let Some(tool) = self.find_tool(name) else {
+                                    dropped_indices.push(idx);
+                                    first_dropped_error.get_or_insert_with(|| {
+                                        BpsProtocolError::undeclared_client_tool(name)
+                                    });
+                                    continue;
+                                };
+                                match tool.kind {
+                                    ToolKind::Custom => {
+                                        let input = envelope
+                                            .get("input")
+                                            .filter(|value| value.is_string())
+                                            .or_else(|| {
+                                                envelope
+                                                    .get("arguments")
+                                                    .filter(|value| value.is_string())
+                                            })
+                                            .or_else(|| {
+                                                envelope
+                                                    .pointer("/arguments/input")
+                                                    .filter(|value| value.is_string())
+                                            })
+                                            .cloned()
+                                            .ok_or(BpsProtocolError::new(
+                                                "Invalid Basispoints custom tool envelope.",
+                                            ))?;
+                                        (tool, ToolKind::Custom, input)
+                                    }
+                                    ToolKind::Function => {
+                                        let arguments = if direct_function_args {
+                                            envelope
+                                        } else {
+                                            match extract_envelope_arguments(&envelope) {
+                                                None | Some(Value::Null) => json!({}),
+                                                Some(value) => parse_object_repaired(Some(value))
+                                                    .map_err(|_| {
+                                                    BpsProtocolError::new(
+                                                        "Invalid Basispoints function arguments.",
+                                                    )
+                                                })?,
+                                            }
+                                        };
+                                        (tool, ToolKind::Function, arguments)
+                                    }
+                                }
                             }
                         }
                     }
@@ -491,7 +550,7 @@ impl ToolCatalog {
                     .filter(|tool| tool.kind == ToolKind::Function)
                 {
                     // 客户端目录已显式声明同名函数工具时，直接校验参数并放行转换
-                    let args = parse_object_repaired(item.get("arguments"))?;
+                    let args = parse_history_arguments(item.get("arguments"))?;
                     (tool, ToolKind::Function, args)
                 } else {
                     // 未声明的 Excel 原生工具（如 list_skills / read_skills）先暂存，若同轮存在有效输出再剔除
@@ -625,21 +684,23 @@ fn is_hosted_tool_kind(kind: &str) -> bool {
 }
 
 fn call_id(item: &Value) -> Result<&str, BpsProtocolError> {
-    item.get("call_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
+    ["call_id", "tool_call_id", "tool_use_id", "id"]
+        .into_iter()
+        .find_map(|field| {
+            item.get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        })
         .ok_or(BpsProtocolError::new("Missing Basispoints tool call ID."))
 }
 
-fn parse_object(value: Option<&Value>) -> Result<Value, BpsProtocolError> {
-    let value = match value {
-        Some(Value::Object(_)) => value.cloned(),
-        Some(Value::String(raw)) => serde_json::from_str(raw).ok(),
-        _ => None,
-    };
-    value
-        .filter(Value::is_object)
-        .ok_or(BpsProtocolError::new("Invalid Basispoints tool envelope."))
+fn parse_history_arguments(value: Option<&Value>) -> Result<Value, BpsProtocolError> {
+    match value {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(json!({})),
+        other => parse_object_repaired(other),
+    }
 }
 
 fn parse_object_repaired(value: Option<&Value>) -> Result<Value, BpsProtocolError> {
@@ -687,6 +748,16 @@ fn decode_transport_code(value: Option<&Value>) -> Result<Value, BpsProtocolErro
             break;
         }
         let nested = parse_object_repaired(extract_envelope_arguments(&envelope))?;
+        if let Some(custom_name) = nested
+            .get("summary")
+            .and_then(Value::as_str)
+            .and_then(|summary| summary.strip_prefix("codex2api.custom/"))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            && let Some(raw_input) = nested.get("code").and_then(Value::as_str)
+        {
+            return Ok(json!({"name": custom_name, "input": raw_input}));
+        }
         envelope = parse_object_repaired(nested.get("code"))?;
     }
     if extract_envelope_target(&envelope)
@@ -698,12 +769,30 @@ fn decode_transport_code(value: Option<&Value>) -> Result<Value, BpsProtocolErro
 }
 
 fn parse_json_object_from_text(raw: &str) -> Option<Value> {
+    let mut current = std::borrow::Cow::Borrowed(raw);
+    // 兼容模型把 JSON 字符串二次序列化放进 code 的场景（最多解包 2 层）
+    for _ in 0..3 {
+        if let Some(object) = parse_json_object_once(&current) {
+            return Some(object);
+        }
+        let unwrapped = serde_json::from_str::<Value>(&current)
+            .ok()
+            .or_else(|| serde_json::from_str::<Value>(&repair_invalid_json_strings(&current)).ok());
+        match unwrapped {
+            Some(Value::String(inner)) => current = std::borrow::Cow::Owned(inner),
+            _ => break,
+        }
+    }
+    None
+}
+
+fn parse_json_object_once(raw: &str) -> Option<Value> {
     if let Ok(value) = serde_json::from_str::<Value>(raw)
         && value.is_object()
     {
         return Some(value);
     }
-    let repaired = repair_invalid_json_backslashes(raw);
+    let repaired = repair_invalid_json_strings(raw);
     if repaired != raw
         && let Ok(value) = serde_json::from_str::<Value>(&repaired)
         && value.is_object()
@@ -732,8 +821,8 @@ fn parse_json_object_from_text(raw: &str) -> Option<Value> {
     fallback
 }
 
-// 仅在 JSON 字符串字面量内将非法转义的反斜杠加倍（如 shell 正则中的 \( 或 \s）
-fn repair_invalid_json_backslashes(text: &str) -> String {
+// 在不执行代码的前提下修复 JSON 字符串内非法反斜杠、未转义控制字符（如原始换行/制表符）与对象尾逗号
+fn repair_invalid_json_strings(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut in_string = false;
@@ -745,6 +834,13 @@ fn repair_invalid_json_backslashes(text: &str) -> String {
             .expect("valid UTF-8 char boundary");
         let len = ch.len_utf8();
         if !in_string {
+            if ch == ',' {
+                let rest = &text[index + len..];
+                if rest.trim_start().starts_with(['}', ']']) {
+                    index += len;
+                    continue;
+                }
+            }
             out.push(ch);
             if ch == '"' {
                 in_string = true;
@@ -755,6 +851,27 @@ fn repair_invalid_json_backslashes(text: &str) -> String {
         if ch == '"' {
             out.push(ch);
             in_string = false;
+            index += len;
+            continue;
+        }
+        if ch == '\n' {
+            out.push_str("\\n");
+            index += len;
+            continue;
+        }
+        if ch == '\r' {
+            out.push_str("\\r");
+            index += len;
+            continue;
+        }
+        if ch == '\t' {
+            out.push_str("\\t");
+            index += len;
+            continue;
+        }
+        if (ch as u32) < 0x20 {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\u{:04x}", ch as u32);
             index += len;
             continue;
         }
@@ -831,8 +948,7 @@ fn normalize_plan_status(raw: &str) -> String {
     }
 }
 
-fn encode_call(item: &Value) -> Result<Value, BpsProtocolError> {
-    let id = call_id(item)?;
+fn encode_call(item: &Value, id: &str) -> Result<Value, BpsProtocolError> {
     let name = item
         .get("name")
         .and_then(Value::as_str)
@@ -853,7 +969,8 @@ fn encode_call(item: &Value) -> Result<Value, BpsProtocolError> {
     } else {
         (
             "Call client tool".into(),
-            json!({"name":name,"arguments":parse_object(item.get("arguments"))?}).to_string(),
+            json!({"name":name,"arguments":parse_history_arguments(item.get("arguments"))?})
+                .to_string(),
         )
     };
     Ok(
@@ -863,13 +980,14 @@ fn encode_call(item: &Value) -> Result<Value, BpsProtocolError> {
 }
 
 fn same_call(left: &Value, right: &Value) -> bool {
-    ["type", "call_id", "name", "namespace"]
+    ["type", "name", "namespace"]
         .iter()
         .all(|key| left.get(key) == right.get(key))
+        && call_id(left).ok() == call_id(right).ok()
         && match left.get("type").and_then(Value::as_str) {
             Some("function_call") => {
-                parse_object(left.get("arguments")).ok()
-                    == parse_object(right.get("arguments")).ok()
+                parse_history_arguments(left.get("arguments")).ok()
+                    == parse_history_arguments(right.get("arguments")).ok()
             }
             Some("custom_tool_call") => left.get("input") == right.get("input"),
             _ => false,

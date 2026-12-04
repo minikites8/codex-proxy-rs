@@ -808,3 +808,131 @@ fn officejs_envelope_aliases_unique_namespace_fallback_and_stray_undeclared_hand
         .unwrap_err();
     assert_eq!(err.message(), "Invalid Basispoints tool target.");
 }
+
+#[test]
+fn recovers_multiline_double_encoded_trailing_comma_and_unprefixed_custom_envelopes() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    let source = json!({
+        "input": "apply and run",
+        "tools": [
+            {"type": "function", "name": "exec_command", "parameters": {"type": "object", "required": ["cmd"], "properties": {"cmd": {"type": "string"}}}},
+            {"type": "custom", "name": "apply_patch"}
+        ]
+    });
+    let prepared = BpsRequest::prepare(&source, "model", identity(), &[]).unwrap();
+    let mut bridge = BpsResponse::new(prepared);
+    let raw_patch = "*** Begin Patch\n*** Update File: a.rs\n@@\n-old\n+new\n*** End Patch\n";
+    let calls = vec![
+        // 1. JSON 字符串内含未转义原始换行/制表符与尾逗号
+        json!({
+            "type": "function_call",
+            "id": "fc_ml",
+            "call_id": "call_ml",
+            "name": "run_officejs",
+            "arguments": json!({
+                "code": "{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"echo a\n\techo b\",},}"
+            }).to_string()
+        }),
+        // 2. 二次序列化 JSON 字符串
+        json!({
+            "type": "function_call",
+            "id": "fc_dbl",
+            "call_id": "call_dbl",
+            "name": "run_officejs",
+            "arguments": json!({
+                "code": serde_json::to_string(&json!({"name":"exec_command","arguments":{"cmd":"pwd"}}).to_string()).unwrap()
+            }).to_string()
+        }),
+        // 3. 省略 codex2api.custom/ 前缀的 apply_patch 原始补丁
+        json!({
+            "type": "function_call",
+            "id": "fc_patch",
+            "call_id": "call_patch",
+            "name": "run_officejs",
+            "arguments": json!({
+                "summary": "Apply patch to a.rs",
+                "code": raw_patch
+            }).to_string()
+        }),
+        // 4. 嵌套一层 run_officejs 包裹 codex2api.custom/apply_patch
+        json!({
+            "type": "function_call",
+            "id": "fc_nested_custom",
+            "call_id": "call_nested_custom",
+            "name": "run_officejs",
+            "arguments": json!({
+                "code": json!({
+                    "name": "run_officejs",
+                    "arguments": {
+                        "summary": "codex2api.custom/apply_patch",
+                        "code": raw_patch
+                    }
+                }).to_string()
+            }).to_string()
+        }),
+    ];
+    let events = bridge
+        .event(json!({"type":"response.completed","response":{"id":"resp_env","status":"completed","output":calls}}))
+        .unwrap();
+    let out = events.last().unwrap()["response"]["output"]
+        .as_array()
+        .unwrap();
+    assert_eq!(out.len(), 4);
+    let ml_args: Value = serde_json::from_str(out[0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(ml_args["cmd"], "echo a\n\techo b");
+    let dbl_args: Value = serde_json::from_str(out[1]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(dbl_args["cmd"], "pwd");
+    assert_eq!(out[2]["type"], "custom_tool_call");
+    assert_eq!(out[2]["name"], "apply_patch");
+    assert_eq!(out[2]["input"], raw_patch);
+    assert_eq!(out[3]["type"], "custom_tool_call");
+    assert_eq!(out[3]["name"], "apply_patch");
+    assert_eq!(out[3]["input"], raw_patch);
+}
+
+#[test]
+fn history_resolves_call_id_aliases_and_pairs_idless_calls_deterministically() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    let prepared = BpsRequest::prepare(
+        &json!({
+            "input": [
+                {"type": "function_call", "id": "call_from_id", "name": "shell", "arguments": ""},
+                {"type": "function_call_output", "tool_call_id": "call_from_id", "output": "ok1"},
+                {"type": "function_call", "name": "shell", "arguments": null},
+                {"type": "function_call_output", "output": "ok2"}
+            ]
+        }),
+        "model",
+        identity(),
+        &[],
+    )
+    .unwrap();
+    let history = prepared.body()["input"].as_array().unwrap();
+    let outputs: Vec<&Value> = history
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .collect();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0]["call_id"], "call_from_id");
+    assert!(outputs[0].get("tool_call_id").is_none());
+    assert_eq!(outputs[1]["call_id"], "call_bps_hist_1");
+
+    // 孤立无 ID 的输出仍必须拒绝，不能伪造调用记录
+    assert!(
+        BpsRequest::prepare(
+            &json!({"input": [{"type": "function_call_output", "output": "orphan"}]}),
+            "model",
+            identity(),
+            &[],
+        )
+        .is_err()
+    );
+}

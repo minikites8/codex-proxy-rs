@@ -92,12 +92,30 @@ fn messages_to_responses_body(
             {
                 "tool_use" => {
                     flush_responses(&mut input, role, &mut parts);
-                    input.push(json!({"type":"function_call","call_id":block.get("id"),"name":block.get("name"),"arguments":block.get("input").cloned().unwrap_or_else(||json!({})).to_string()}));
+                    let call_id = ["id", "call_id", "tool_use_id", "tool_call_id"]
+                        .into_iter()
+                        .find_map(|field| {
+                            block
+                                .get(field)
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.trim().is_empty())
+                        });
+                    input.push(json!({"type":"function_call","call_id":call_id,"name":block.get("name"),"arguments":block.get("input").cloned().unwrap_or_else(||json!({})).to_string()}));
                 }
                 "tool_result" => {
                     flush_responses(&mut input, role, &mut parts);
                     let output = tool_output_to_responses(block.get("content"));
-                    input.push(json!({"type":"function_call_output","call_id":block.get("tool_use_id"),"output":output}));
+                    let call_id = ["tool_use_id", "call_id", "tool_call_id", "id"]
+                        .into_iter()
+                        .find_map(|field| {
+                            block
+                                .get(field)
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.trim().is_empty())
+                        });
+                    input.push(
+                        json!({"type":"function_call_output","call_id":call_id,"output":output}),
+                    );
                 }
                 "thinking" | "redacted_thinking" => {
                     flush_responses(&mut input, role, &mut parts);
