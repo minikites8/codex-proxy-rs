@@ -2,8 +2,8 @@
 
 use gateway_core::{
     account::{
-        CredentialRevision, NewProviderAccount, PlaintextCredential, ProviderAccount,
-        ProviderAccountId, ProviderAccountStore,
+        CredentialRevision, CredentialState, NewProviderAccount, PlaintextCredential,
+        ProviderAccount, ProviderAccountId, ProviderAccountStore, QuotaState,
     },
     routing::ProviderKind,
 };
@@ -36,7 +36,7 @@ async fn add_account(accounts: &crate::support::MemoryProviderAccountStore, id: 
 }
 
 #[tokio::test]
-async fn one_failed_account_does_not_publish_a_partial_authoritative_catalog() {
+async fn healthy_accounts_still_publish_catalog_when_another_account_fails_or_is_expired() {
     let server = MockServer::start().await;
     let accounts = Arc::new(crate::support::MemoryProviderAccountStore::default());
     let first = format!(
@@ -47,8 +47,37 @@ async fn one_failed_account_does_not_publish_a_partial_authoritative_catalog() {
         "{}-second",
         crate::credential::token("app_fnr0pYvVwwFDocDumLG3H2Bp")
     );
+    let expired = format!(
+        "{}-expired",
+        crate::credential::token("app_fnr0pYvVwwFDocDumLG3H2Bp")
+    );
     add_account(&accounts, "acct_catalog-first", &first).await;
     add_account(&accounts, "acct_catalog-second", &second).await;
+    accounts
+        .create_account(NewProviderAccount {
+            account: ProviderAccount::new(
+                ProviderAccountId::new("acct_catalog-expired").unwrap(),
+                ProviderKind::new("bps").unwrap(),
+                "acct_catalog-expired".into(),
+                Some("user-test".into()),
+                "oauth".into(),
+                CredentialRevision::new(1).unwrap(),
+                None,
+            )
+            .with_account_facts(
+                true,
+                CredentialState::Expired,
+                QuotaState::unknown(),
+                None,
+                None,
+            ),
+            model_access: None,
+            credential: PlaintextCredential::new(
+                json!({"access_token":expired}).as_object().unwrap().clone(),
+            ),
+        })
+        .await
+        .unwrap();
     Mock::given(method("GET"))
         .and(path("/basispoints/api/responses/access"))
         .and(header("authorization", format!("Bearer {first}")))
@@ -61,6 +90,49 @@ async fn one_failed_account_does_not_publish_a_partial_authoritative_catalog() {
     Mock::given(method("GET"))
         .and(path("/basispoints/api/responses/access"))
         .and(header("authorization", format!("Bearer {second}")))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 已标记 Expired 的账号不应发起上游目录请求
+    Mock::given(method("GET"))
+        .and(path("/basispoints/api/responses/access"))
+        .and(header("authorization", format!("Bearer {expired}")))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let provider = provider_bps::initialize(
+        provider_bps::BpsConfig {
+            base_url: server.uri(),
+            auth_base_url: server.uri(),
+            quota_base_url: server.uri(),
+            ..Default::default()
+        },
+        crate::support::ports_with(accounts),
+    )
+    .unwrap()
+    .core;
+    let models = provider.query_model_capabilities().await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].upstream_model().as_str(), "visible-model");
+    let catalog_accounts = models[0].catalog_accounts().unwrap();
+    assert!(catalog_accounts.contains(&ProviderAccountId::new("acct_catalog-first").unwrap()));
+    assert!(!catalog_accounts.contains(&ProviderAccountId::new("acct_catalog-second").unwrap()));
+    assert!(!catalog_accounts.contains(&ProviderAccountId::new("acct_catalog-expired").unwrap()));
+}
+
+#[tokio::test]
+async fn total_catalog_failure_still_returns_unavailable_error() {
+    let server = MockServer::start().await;
+    let accounts = Arc::new(crate::support::MemoryProviderAccountStore::default());
+    let first = format!(
+        "{}-first",
+        crate::credential::token("app_fnr0pYvVwwFDocDumLG3H2Bp")
+    );
+    add_account(&accounts, "acct_catalog-all-fail", &first).await;
+    Mock::given(method("GET"))
+        .and(path("/basispoints/api/responses/access"))
         .respond_with(ResponseTemplate::new(503))
         .expect(1)
         .mount(&server)

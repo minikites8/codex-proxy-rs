@@ -366,7 +366,7 @@ pub(crate) async fn events(
                 })?;
                 for event in events {
                     if event.data != "[DONE]" {
-                        yield serde_json::from_str(&event.data).map_err(|_| {
+                        let parsed: Value = serde_json::from_str(&event.data).map_err(|_| {
                             protocol_with_diagnostic(
                                 UpstreamSendState::Sent,
                                 "bps_sse_decode",
@@ -374,6 +374,29 @@ pub(crate) async fn events(
                                 "BPS SSE 事件载荷不是合法 JSON",
                             )
                         })?;
+                        if let Some(kind) = parsed.get("type").and_then(Value::as_str) {
+                            if kind == "basispoints.response.server_draining" {
+                                Err(ProviderError::new(
+                                    ProviderErrorKind::Unavailable,
+                                    UpstreamSendState::Sent,
+                                )
+                                .with_diagnostic(
+                                    ProviderDiagnostic::new(
+                                        "BPS 上游节点正在排空下线 (basispoints.response.server_draining)",
+                                    )
+                                    .with_classification(
+                                        "bps_sse_stream",
+                                        "basispoints_server_draining",
+                                    ),
+                                )
+                                .with_retry_prohibited())?;
+                            }
+                            if kind.starts_with("basispoints.response.") && !kind.ends_with(".error")
+                            {
+                                continue;
+                            }
+                        }
+                        yield parsed;
                     }
                 }
                 if drained { break; }
@@ -509,10 +532,6 @@ pub(crate) async fn events(
                             )
                         })?;
                         match kind {
-                            "basispoints.response.resume_token"
-                            | "basispoints.response.metadata"
-                            | "basispoints.response.upstream_sent"
-                            | "basispoints.response.heartbeat" => continue,
                             "basispoints.response.server_draining" => Err(ProviderError::new(
                                 ProviderErrorKind::Unavailable,
                                 UpstreamSendState::Sent,
@@ -524,6 +543,12 @@ pub(crate) async fn events(
                                 .with_classification("bps_ws_stream", "basispoints_server_draining"),
                             )
                             .with_retry_prohibited())?,
+                            // 跳过所有非错误类 basispoints.response.* 传输控制帧，避免上游新增元信息/心跳帧导致断流
+                            kind if kind.starts_with("basispoints.response.")
+                                && !kind.ends_with(".error") =>
+                            {
+                                continue;
+                            }
                             "error" => {}
                             kind if kind.starts_with("response.") => {}
                             other => Err(protocol_with_diagnostic(

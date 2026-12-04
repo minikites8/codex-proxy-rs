@@ -5,5 +5,5 @@ mod request;
 mod response;
 mod stream;
 
-pub use request::messages_to_responses_request;
+pub use request::{messages_to_responses_request, messages_to_responses_request_with_policy};
 pub use stream::ResponsesToMessagesStream;

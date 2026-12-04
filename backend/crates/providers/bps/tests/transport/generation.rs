@@ -471,12 +471,12 @@ async fn websocket_rejects_truncation_draining_and_invalid_frames() {
         ),
         (
             Message::Text(
-                json!({"type":"basispoints.response.unknown_control","secret":"PRIVATE_FRAME"})
+                json!({"type":"unexpected.control","secret":"PRIVATE_FRAME"})
                     .to_string()
                     .into(),
             ),
             "basispoints_ws_unknown_event",
-            "basispoints.response.unknown_control",
+            "unexpected.control",
         ),
     ] {
         let (base, listener) = server().await;
@@ -747,5 +747,74 @@ async fn inline_image_upload_and_tool_relay_share_websocket_outbound_preparation
     );
     assert_eq!(events[0]["item"]["name"], "shell");
     assert_eq!(events[2]["response"]["output"][0]["call_id"], "call_native");
+    joined(task).await;
+}
+
+#[tokio::test]
+async fn websocket_ignores_non_draining_control_frames_and_recovers_on_server_draining() {
+    let (base, listener) = server().await;
+    let task = tokio::spawn(async move {
+        let mut socket = accept(listener).await;
+        payload(&mut socket).await;
+        send(
+            &mut socket,
+            json!({"type":"basispoints.response.metrics","latency_ms":12}),
+        )
+        .await;
+        send(
+            &mut socket,
+            json!({"type":"response.created","response":{"id":"resp_drain","status":"in_progress","output":[]}}),
+        )
+        .await;
+        send(
+            &mut socket,
+            json!({"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"thinking"}),
+        )
+        .await;
+        let msg = json!({"type":"message","id":"msg_drain","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"all good"}]});
+        send(
+            &mut socket,
+            json!({"type":"response.output_item.added","output_index":1,"item":msg}),
+        )
+        .await;
+        send(
+            &mut socket,
+            json!({"type":"response.output_item.done","output_index":1,"item":msg}),
+        )
+        .await;
+        // 全部输出项已完成时收到 server_draining，应自动恢复为 response.completed 而非报错
+        send(
+            &mut socket,
+            json!({"type":"basispoints.response.server_draining"}),
+        )
+        .await;
+    });
+    let mut response = stream(
+        base,
+        json!({"model":"model","input":"hello"}),
+        None,
+        CancellationToken::new(),
+    )
+    .await;
+    let mut saw_reasoning = false;
+    let mut saw_completed = false;
+    while let Some(item) = response.next().await {
+        let event = item.unwrap();
+        if event
+            .canonical_facts()
+            .iter()
+            .any(|fact| matches!(fact, gateway_core::event::GatewayEvent::ReasoningDelta(d) if d.text == "thinking"))
+        {
+            saw_reasoning = true;
+        }
+        if event
+            .wire_event()
+            .is_some_and(|wire| wire.data()["type"] == "response.completed")
+        {
+            saw_completed = true;
+        }
+    }
+    assert!(saw_reasoning);
+    assert!(saw_completed);
     joined(task).await;
 }

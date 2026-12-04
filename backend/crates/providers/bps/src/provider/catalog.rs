@@ -1,8 +1,9 @@
 //! 从 BPS 账号访问目录编译模型能力，保留每个模型的来源账号
 
 use crate::{BpsError, credential::Credential, provider::BpsProvider, transport::network};
+use futures::StreamExt;
 use gateway_core::{
-    account::{CredentialRevision, ProviderAccount, ProviderAccountId},
+    account::{CredentialRevision, CredentialState, ProviderAccount, ProviderAccountId},
     operation::{Feature, OperationKind},
     routing::{
         ModelCapabilities, ModelPresentation, ProviderModelCapabilities, SupportLevel,
@@ -13,6 +14,18 @@ use gateway_protocol::bps::BpsImagePolicy;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
+
+const CATALOG_DISCOVERY_CONCURRENCY: usize = 8;
+
+/// 仅对已启用且凭据非明确失效的 OAuth 账号查询目录，避免故障账号拖慢或污染健康池
+pub(crate) fn eligible_catalog_account(account: &ProviderAccount) -> bool {
+    account.enabled()
+        && account.authentication_kind() == "oauth"
+        && matches!(
+            account.credential_state(),
+            CredentialState::Unknown | CredentialState::Ready
+        )
+}
 
 #[derive(Clone)]
 pub(crate) struct CatalogEntry {
@@ -133,9 +146,27 @@ impl BpsProvider {
             .await
             .map_err(|_| BpsError::Unavailable)?;
         let credential = Credential::parse(loaded.credential.expose_to_provider())?;
-        let models = self
+        let models = match self
             .fetch_catalog(&credential, account.outbound_proxy())
-            .await?;
+            .await
+        {
+            Ok(models) => models,
+            Err(error @ BpsError::Upstream(401 | 403)) => {
+                // 上游明确拒绝认证或权限时立刻清理本机旧缓存，避免目录继续暴露已失权账号
+                if self
+                    .catalogs
+                    .write()
+                    .expect("BPS catalog lock poisoned")
+                    .remove(account.id())
+                    .is_some()
+                {
+                    self.generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         // 网络响应不能在账号删除或凭据轮换后重新发布旧权限
         let current = self
             .ports
@@ -179,6 +210,18 @@ impl BpsProvider {
         Ok(entry)
     }
 
+    fn cached_catalog(&self, account: &ProviderAccount) -> Option<CatalogEntry> {
+        self.catalogs
+            .read()
+            .expect("BPS catalog lock poisoned")
+            .get(account.id())
+            .filter(|entry| {
+                entry.revision == account.revision()
+                    && entry.outbound_proxy.as_ref() == account.outbound_proxy()
+            })
+            .cloned()
+    }
+
     pub(crate) async fn discover_models(&self) -> Result<Vec<ProviderModelCapabilities>, BpsError> {
         let accounts = self
             .ports
@@ -186,40 +229,77 @@ impl BpsProvider {
             .list_for_provider(&self.kind, false)
             .await
             .map_err(|_| BpsError::Unavailable)?;
-        // 删除和停用可能由其他进程完成，本机目录不能永久保留已退出账号的出口信息
-        let live = accounts
+        // 删除、停用或凭据已失效的账号不再保留本地目录，也不应阻塞健康账号的目录发布
+        let runnable = accounts
+            .into_iter()
+            .filter(eligible_catalog_account)
+            .collect::<Vec<_>>();
+        let live = runnable
             .iter()
             .map(ProviderAccount::id)
+            .cloned()
             .collect::<BTreeSet<_>>();
         self.catalogs
             .write()
             .expect("BPS catalog lock poisoned")
             .retain(|id, _| live.contains(id));
+        let results = futures::stream::iter(runnable.into_iter().map(|account| async move {
+            let result = self.account_catalog(&account, false).await;
+            (account, result)
+        }))
+        .buffered(CATALOG_DISCOVERY_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
         let mut models: BTreeMap<String, DiscoveredModel> = BTreeMap::new();
         let mut failed = false;
-        for account in &accounts {
-            match self.account_catalog(account, false).await {
-                Ok(catalog) => {
-                    for (id, label, efforts) in catalog.models {
-                        let entry = models.entry(id).or_insert_with(|| DiscoveredModel {
-                            label,
-                            efforts,
-                            accounts: BTreeSet::new(),
-                            images: BpsImagePolicy::Reject,
-                        });
-                        entry.accounts.insert(account.id().clone());
-                        if catalog.images == BpsImagePolicy::Enabled
-                            || entry.images == BpsImagePolicy::Reject
-                        {
-                            entry.images = catalog.images;
-                        }
+        for (account, result) in results {
+            let catalog = match result {
+                Ok(catalog) => Some(catalog),
+                Err(error) => {
+                    // 仅对瞬态上游/网络失败复用同版本旧缓存；认证或权限错误不回退
+                    let transient = matches!(
+                        error,
+                        BpsError::Unavailable
+                            | BpsError::Busy
+                            | BpsError::Upstream(429 | 500..=599)
+                    );
+                    if transient && let Some(cached) = self.cached_catalog(&account) {
+                        tracing::warn!(
+                            provider = "bps",
+                            stage = "catalog_discover",
+                            "BPS account catalog refresh failed transiently; reusing cached catalog"
+                        );
+                        Some(cached)
+                    } else {
+                        tracing::warn!(
+                            provider = "bps",
+                            stage = "catalog_discover",
+                            "BPS account catalog query failed; continuing with remaining accounts"
+                        );
+                        failed = true;
+                        None
                     }
                 }
-                Err(_) => failed = true,
+            };
+            if let Some(catalog) = catalog {
+                for (id, label, efforts) in catalog.models {
+                    let entry = models.entry(id).or_insert_with(|| DiscoveredModel {
+                        label,
+                        efforts,
+                        accounts: BTreeSet::new(),
+                        images: BpsImagePolicy::Reject,
+                    });
+                    entry.accounts.insert(account.id().clone());
+                    if catalog.images == BpsImagePolicy::Enabled
+                        || entry.images == BpsImagePolicy::Reject
+                    {
+                        entry.images = catalog.images;
+                    }
+                }
             }
         }
-        // 部分读取失败属于未知目录，不能把缺失账号的模型当作权威撤回
-        if failed {
+        // 只有在全部可用模型为空且存在读取失败时才报错，避免单个故障账号拖垮整个 BPS 池
+        if models.is_empty() && failed {
             return Err(BpsError::Unavailable);
         }
         models

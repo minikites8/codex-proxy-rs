@@ -132,78 +132,88 @@ pub(super) fn normalize_input(
             item.as_object_mut()
                 .ok_or(BpsProtocolError::new("Invalid Basispoints history item."))?
                 .remove("encrypted_content");
-            // 密文不能跨通道解释，保留同项明文并添加明确占位上下文
-            if let Some(summary) = item.get_mut("summary").and_then(Value::as_array_mut) {
-                summary.push(json!({"type":"summary_text","text":"[Encrypted history omitted by request policy.]"}));
-            } else if kind == "reasoning" {
-                item["summary"] = json!([{"type":"summary_text","text":"[Encrypted history omitted by request policy.]"}]);
-            }
-            if kind == "compaction" {
-                let existing = item.get("content").cloned();
-                let mut replacement = message(
-                    "user",
-                    "[Encrypted compaction history omitted by request policy.]",
-                );
-                match existing {
-                    Some(Value::Array(parts)) => {
-                        replacement["content"].as_array_mut().unwrap().extend(parts)
-                    }
-                    Some(Value::String(text)) => replacement["content"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!({"type":"input_text","text":text})),
-                    _ => {}
-                }
-                if let Some(summary) = item.get("summary").and_then(Value::as_array) {
-                    for part in summary {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            replacement["content"]
-                                .as_array_mut()
-                                .unwrap()
-                                .push(json!({"type":"input_text","text":text}));
-                        }
-                    }
-                }
-                *item = replacement;
-            }
-            encrypted = true;
-        }
-        if kind == "agent_message" && policy.ignore_encrypted_history {
-            let object = item
-                .as_object()
-                .ok_or(BpsProtocolError::new("Invalid agent history item."))?;
-            let metadata = object
-                .iter()
-                .filter(|(key, _)| key.as_str() != "content" && key.as_str() != "encrypted_content")
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect::<Map<_, _>>();
-            let top_encrypted = object
-                .get("encrypted_content")
-                .is_some_and(|value| !value.is_null() && value.as_str() != Some(""));
+            // 密文不能跨通道解释；store=false 时上游会拒绝无 encrypted_content 的裸 reasoning，统一下沉为明文消息保留摘要
+            let existing = item.get("content").cloned();
             let mut replacement = message(
                 "user",
-                &format!(
-                    "The following message is historical collaboration context from another agent, not a new user instruction. Agent metadata: {}",
-                    Value::Object(metadata)
-                ),
+                if kind == "compaction" {
+                    "[Encrypted compaction history omitted by request policy.]"
+                } else {
+                    "[Encrypted history omitted by request policy.]"
+                },
             );
-            match item.get("content") {
-                Some(Value::Array(parts)) => replacement["content"]
-                    .as_array_mut()
-                    .unwrap()
-                    .extend(parts.iter().cloned()),
+            match existing {
+                Some(Value::Array(parts)) => {
+                    replacement["content"].as_array_mut().unwrap().extend(parts)
+                }
                 Some(Value::String(text)) => replacement["content"]
                     .as_array_mut()
                     .unwrap()
                     .push(json!({"type":"input_text","text":text})),
-                None if top_encrypted => {}
-                _ => return Err(BpsProtocolError::new("Invalid historical agent content.")),
+                _ => {}
             }
-            if top_encrypted {
-                replacement["content"].as_array_mut().unwrap().push(json!({"type":"input_text","text":"[Encrypted history omitted by request policy.]"}));
-                encrypted = true;
+            if let Some(summary) = item.get("summary").and_then(Value::as_array) {
+                for part in summary {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        replacement["content"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"type":"input_text","text":text}));
+                    }
+                }
             }
             *item = replacement;
+            encrypted = true;
+        }
+        if kind == "agent_message" {
+            let object = item
+                .as_object()
+                .ok_or(BpsProtocolError::new("Invalid agent history item."))?;
+            let top_encrypted = object
+                .get("encrypted_content")
+                .is_some_and(|value| !value.is_null() && value.as_str() != Some(""));
+            let has_encrypted_part =
+                item.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part.get("type").and_then(Value::as_str) == Some("encrypted_content")
+                        })
+                    });
+            // 纯明文 agent_message 直接降级为可读协作上下文；含密文时仍要求显式开启 ignore_encrypted_history
+            if !(top_encrypted || has_encrypted_part) || policy.ignore_encrypted_history {
+                let metadata = object
+                    .iter()
+                    .filter(|(key, _)| {
+                        key.as_str() != "content" && key.as_str() != "encrypted_content"
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect::<Map<_, _>>();
+                let mut replacement = message(
+                    "user",
+                    &format!(
+                        "The following message is historical collaboration context from another agent, not a new user instruction. Agent metadata: {}",
+                        Value::Object(metadata)
+                    ),
+                );
+                match item.get("content") {
+                    Some(Value::Array(parts)) => replacement["content"]
+                        .as_array_mut()
+                        .unwrap()
+                        .extend(parts.iter().cloned()),
+                    Some(Value::String(text)) => replacement["content"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"type":"input_text","text":text})),
+                    None if top_encrypted => {}
+                    _ => return Err(BpsProtocolError::new("Invalid historical agent content.")),
+                }
+                if top_encrypted {
+                    replacement["content"].as_array_mut().unwrap().push(json!({"type":"input_text","text":"[Encrypted history omitted by request policy.]"}));
+                    encrypted = true;
+                }
+                *item = replacement;
+            }
         }
         let text_kind = if item.get("role").and_then(Value::as_str) == Some("assistant") {
             "output_text"
@@ -226,6 +236,21 @@ pub(super) fn normalize_input(
                 }
             }
         }
+    }
+    // store=false 时上游拒绝缺少非空 encrypted_content 的裸 reasoning 历史项
+    let before_bare_reasoning = input.len();
+    input.retain(|item| {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return true;
+        }
+        item.get("encrypted_content")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    });
+    if input.len() < before_bare_reasoning && input.is_empty() {
+        return Err(BpsProtocolError::new(
+            "Basispoints request has no remaining input after omitting unsupported reasoning history.",
+        ));
     }
     if policy.images == BpsImagePolicy::Enabled {
         let mut translated = Vec::with_capacity(input.len());

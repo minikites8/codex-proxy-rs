@@ -744,3 +744,67 @@ fn native_update_plan_and_lenient_officejs_envelopes_roundtrip_cleanly() {
     );
     assert!(!next.body().to_string().contains("encrypted_function_args"));
 }
+
+#[test]
+fn officejs_envelope_aliases_unique_namespace_fallback_and_stray_undeclared_handling() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    let source = json!({
+        "input": "run tools",
+        "tools": [
+            {"type": "function", "name": "exec_command", "parameters": {"type": "object", "required": ["cmd"], "properties": {"cmd": {"type": "string"}}}},
+            {"type": "function", "name": "get_status", "parameters": {"type": "object"}},
+            {"type": "namespace", "name": "mcp", "tools": [
+                {"type": "function", "name": "lookup_doc", "parameters": {"type": "object", "required": ["q"], "properties": {"q": {"type": "string"}}}}
+            ]}
+        ]
+    });
+    let prepared = BpsRequest::prepare(&source, "model", identity(), &[]).unwrap();
+    let mut bridge = BpsResponse::new(prepared);
+    // 1. tool_name + parameters 别名、2. OpenAI nested function 信封、3. summary 携带函数名 + code 直接为参数 JSON、
+    // 4. 唯一命名空间工具省略前缀、5. 无参数函数省略 arguments、6. 混杂未声明 request_permissions 与非法目标项
+    let calls = vec![
+        json!({"type":"function_call","id":"fc_1","call_id":"call_1","name":"run_officejs","arguments":json!({"code":json!({"tool_name":"exec_command","parameters":{"cmd":"pwd"}}).to_string()}).to_string()}),
+        json!({"type":"function_call","id":"fc_2","call_id":"call_2","name":"run_officejs","arguments":json!({"code":json!({"type":"function","function":{"name":"exec_command","arguments":{"cmd":"ls"}}}).to_string()}).to_string()}),
+        json!({"type":"function_call","id":"fc_3","call_id":"call_3","name":"run_officejs","arguments":json!({"summary":"codex2api.function/exec_command","code":json!({"cmd":"whoami"}).to_string()}).to_string()}),
+        json!({"type":"function_call","id":"fc_4","call_id":"call_4","name":"run_officejs","arguments":json!({"code":json!({"name":"lookup_doc","arguments":{"q":"bps"}}).to_string()}).to_string()}),
+        json!({"type":"function_call","id":"fc_5","call_id":"call_5","name":"run_officejs","arguments":json!({"code":json!({"name":"get_status"}).to_string()}).to_string()}),
+        json!({"type":"function_call","id":"fc_6","call_id":"call_6","name":"run_officejs","arguments":json!({"code":json!({"name":"request_permissions","arguments":{}}).to_string()}).to_string()}),
+        json!({"type":"function_call","id":"fc_7","call_id":"call_7","name":"run_officejs","arguments":json!({"code":json!({"irrelevant":1}).to_string()}).to_string()}),
+    ];
+    let events = bridge
+        .event(json!({"type":"response.completed","response":{"id":"resp_aliases","status":"completed","output":calls}}))
+        .unwrap();
+    let out = events.last().unwrap()["response"]["output"]
+        .as_array()
+        .unwrap();
+    assert_eq!(out.len(), 5);
+    assert_eq!(out[0]["name"], "exec_command");
+    assert_eq!(out[1]["name"], "exec_command");
+    assert_eq!(out[2]["name"], "exec_command");
+    assert_eq!(out[3]["name"], "lookup_doc");
+    assert_eq!(out[3]["namespace"], "mcp");
+    assert_eq!(out[4]["name"], "get_status");
+    assert_eq!(out[4]["arguments"], "{}");
+
+    // 单独出现未声明 request_permissions 或缺少目标时仍必须严格拒绝并保留原错误信息
+    let standalone_undeclared = BpsRequest::prepare(&source, "model", identity(), &[]).unwrap();
+    let mut bridge = BpsResponse::new(standalone_undeclared);
+    let err = bridge
+        .event(json!({"type":"response.completed","response":{"id":"resp_u","status":"completed","output":[{"type":"function_call","id":"fc_u","call_id":"call_u","name":"run_officejs","arguments":json!({"code":json!({"name":"request_permissions","arguments":{}}).to_string()}).to_string()}]}}))
+        .unwrap_err();
+    assert_eq!(
+        err.message(),
+        "Basispoints returned an undeclared client tool 'request_permissions'."
+    );
+
+    let standalone_invalid = BpsRequest::prepare(&source, "model", identity(), &[]).unwrap();
+    let mut bridge = BpsResponse::new(standalone_invalid);
+    let err = bridge
+        .event(json!({"type":"response.completed","response":{"id":"resp_i","status":"completed","output":[{"type":"function_call","id":"fc_i","call_id":"call_i","name":"run_officejs","arguments":json!({"code":json!({"irrelevant":1}).to_string()}).to_string()}]}}))
+        .unwrap_err();
+    assert_eq!(err.message(), "Invalid Basispoints tool target.");
+}

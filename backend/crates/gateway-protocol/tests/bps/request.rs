@@ -261,3 +261,67 @@ fn native_web_search_call_history_passes_through_by_default() {
             .any(|item| item == &search_item)
     );
 }
+
+#[test]
+fn lenient_request_fields_accept_null_parallel_and_parameters_and_auto_effort() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    let req = BpsRequest::prepare(
+        &json!({
+            "input": "hello",
+            "parallel_tool_calls": null,
+            "reasoning": {"effort": " AUTO "},
+            "tools": [{"type": "function", "name": "ping", "parameters": null}]
+        }),
+        "model",
+        identity(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(req.body()["reasoning_effort"], "medium");
+
+    let high = BpsRequest::prepare(
+        &json!({"input": "hello", "reasoning": {"effort": "HIGH"}}),
+        "model",
+        identity(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(high.body()["reasoning_effort"], "high");
+
+    // Messages -> Responses: budget_tokens=-1 生成 effort="auto"，经 BPS 归并到 medium；
+    // omit_unsupported_hosted_tools=true 时允许带 max_uses 的 web_search_* 交给后续策略剔除
+    let messages_req = json!({
+        "model": "claude-opus",
+        "max_tokens": 1024,
+        "thinking": {"type": "enabled", "budget_tokens": -1},
+        "tools": [
+            {"type": "web_search_20250305", "name": "web_search", "max_uses": 3},
+            {"name": "shell", "input_schema": {"type": "object"}}
+        ],
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let map = messages_req.as_object().unwrap();
+    assert!(
+        gateway_protocol::bps::messages::messages_to_responses_request_with_policy(map, false)
+            .is_err()
+    );
+    let converted =
+        gateway_protocol::bps::messages::messages_to_responses_request_with_policy(map, true)
+            .unwrap();
+    let prepared = BpsRequest::prepare_with_policy(
+        &serde_json::Value::Object(converted),
+        "model",
+        identity(),
+        &[],
+        gateway_protocol::bps::BpsRequestPolicy {
+            omit_unsupported_hosted_tools: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(prepared.body()["reasoning_effort"], "medium");
+}

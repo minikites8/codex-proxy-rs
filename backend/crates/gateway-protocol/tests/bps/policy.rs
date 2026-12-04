@@ -374,3 +374,90 @@ fn encrypted_agent_context_is_lowered_when_history_omission_is_enabled() {
     assert!(!opaque_wire.contains("ONLY_PRIVATE"));
     assert!(opaque_wire.contains("Encrypted history omitted by request policy"));
 }
+
+#[test]
+fn bare_reasoning_and_stripped_reasoning_never_reach_upstream_and_plaintext_agent_lowers_by_default()
+ {
+    // 1. ignore_encrypted_history 剥离密文后 reasoning 必须降级为 message，不能留裸 reasoning
+    let stripped = prepare(
+        json!({
+            "input": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "thought"}], "encrypted_content": "PRIVATE_ENC"},
+                {"role": "user", "content": "next"}
+            ]
+        }),
+        BpsRequestPolicy {
+            ignore_encrypted_history: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        stripped.body()["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"))
+    );
+    assert!(stripped.body().to_string().contains("thought"));
+
+    // 2. 原本缺少 encrypted_content 的裸 reasoning 在 store=false 下会被直接剔除
+    let bare = prepare(
+        json!({
+            "input": [
+                {"type": "reasoning", "id": "rs_bare", "summary": []},
+                {"role": "user", "content": "continue"}
+            ]
+        }),
+        BpsRequestPolicy::default(),
+    )
+    .unwrap();
+    assert!(
+        bare.body()["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("type").and_then(Value::as_str) != Some("reasoning"))
+    );
+
+    // 3. 纯明文 agent_message 即使未开启 ignore_encrypted_history 也应直接降级为可读协作上下文
+    let plain_agent = prepare(
+        json!({
+            "input": [
+                {"type": "agent_message", "author": "/root/worker", "content": [{"type": "input_text", "text": "done checking"}]},
+                {"role": "user", "content": "summarize"}
+            ]
+        }),
+        BpsRequestPolicy::default(),
+    )
+    .unwrap();
+    assert!(plain_agent.body().to_string().contains("done checking"));
+    assert!(
+        plain_agent.body()["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("type").and_then(Value::as_str) != Some("agent_message"))
+    );
+
+    // 4. 新版本托管工具类型前缀（web_search_* / computer_*）在 omit_unsupported_hosted_tools 下会被省略
+    let hosted = prepare(
+        json!({
+            "input": "hello",
+            "tools": [
+                {"type": "web_search_2026_01_01"},
+                {"type": "computer_20251124"},
+                {"type": "function", "name": "shell", "parameters": {"type": "object"}}
+            ]
+        }),
+        BpsRequestPolicy {
+            omit_unsupported_hosted_tools: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wire = hosted.body().to_string();
+    assert!(wire.contains("web_search_2026_01_01"));
+    assert!(wire.contains("computer_20251124"));
+    assert!(wire.contains("Hosted tools unavailable"));
+}

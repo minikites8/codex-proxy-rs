@@ -72,22 +72,34 @@ impl BpsProvider {
                 UpstreamSendState::NotSent,
             ));
         };
+        let loaded = self
+            .ports
+            .accounts()
+            .load_credential(account.id(), account.revision())
+            .await
+            .map_err(|_| not_sent(BpsError::Unavailable))?;
+        let credential =
+            Credential::parse(loaded.credential.expose_to_provider()).map_err(not_sent)?;
+        let transport = credential.transport(self.config.upstream_transport);
+        let policy = credential.request_policy(&self.config);
         let source = Value::Object(if translator.is_some() {
-            gateway_protocol::bps::messages::messages_to_responses_request(original).map_err(
-                |error| {
-                    BpsError::Protocol
-                        .execution(UpstreamSendState::NotSent)
-                        .with_diagnostic(
-                            ProviderDiagnostic::new(format!("BPS Messages 请求转换失败：{error}"))
-                                .with_classification(
-                                    "bps_request_prepare",
-                                    "basispoints_messages_request_invalid",
-                                ),
-                        )
-                        .with_source(error)
-                        .with_retry_prohibited()
-                },
-            )?
+            gateway_protocol::bps::messages::messages_to_responses_request_with_policy(
+                original,
+                policy.omit_unsupported_hosted_tools,
+            )
+            .map_err(|error| {
+                BpsError::Protocol
+                    .execution(UpstreamSendState::NotSent)
+                    .with_diagnostic(
+                        ProviderDiagnostic::new(format!("BPS Messages 请求转换失败：{error}"))
+                            .with_classification(
+                                "bps_request_prepare",
+                                "basispoints_messages_request_invalid",
+                            ),
+                    )
+                    .with_source(error)
+                    .with_retry_prohibited()
+            })?
         } else {
             original.clone()
         });
@@ -115,16 +127,6 @@ impl BpsProvider {
             prompt_cache_key: session_cache_key.map(|_| format!("bps-{scope}")),
         };
         let replays = self.replays(&scope);
-        let loaded = self
-            .ports
-            .accounts()
-            .load_credential(account.id(), account.revision())
-            .await
-            .map_err(|_| not_sent(BpsError::Unavailable))?;
-        let credential =
-            Credential::parse(loaded.credential.expose_to_provider()).map_err(not_sent)?;
-        let transport = credential.transport(self.config.upstream_transport);
-        let policy = credential.request_policy(&self.config);
         let image_plan = if policy.images == gateway_protocol::bps::BpsImagePolicy::Enabled {
             Some(ImagePlan::prepare(source.clone()).map_err(not_sent)?)
         } else {
@@ -757,13 +759,18 @@ impl Canonical {
         }
         if self.response_id.is_some() {
             match kind {
-                "response.output_text.delta" | "response.reasoning_summary_text.delta" => {
+                "response.output_text.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.reasoning_text.delta" => {
                     let text = event
                         .get("delta")
                         .and_then(Value::as_str)
                         .ok_or_else(protocol)?
                         .to_owned();
-                    let reasoning = kind == "response.reasoning_summary_text.delta";
+                    let reasoning = matches!(
+                        kind,
+                        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta"
+                    );
                     if self.content.insert(index) {
                         facts.push(GatewayEvent::ContentAdded(ContentItem::new(
                             index,
@@ -1124,6 +1131,7 @@ fn is_recoverable_stream_cutoff(error: &ProviderError) -> bool {
                 | "basispoints_ws_closed_early"
                 | "basispoints_ws_read_failed"
                 | "basispoints_sse_read_failed"
+                | "basispoints_server_draining"
         )
     )
 }

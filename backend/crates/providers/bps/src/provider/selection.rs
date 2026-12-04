@@ -1,11 +1,12 @@
 //! BPS 账号选择与冷流执行，跨账号重试仍由 Core 裁决
 
-use super::catalog::CatalogEntry;
+use super::catalog::{CatalogEntry, eligible_catalog_account};
 use crate::{
     BpsConfig,
     profile::{PROVIDER, kind},
 };
 use async_trait::async_trait;
+use futures::StreamExt;
 use gateway_core::concurrency::{
     CapacityWait, ConcurrencyQueuePolicy, ConcurrencyWaitQueue, QueueRejection,
 };
@@ -192,6 +193,7 @@ impl BpsProvider {
             }
             let mut eligible = Vec::new();
             let mut catalog_failed = false;
+            let mut catalog_candidates = Vec::new();
             for account in pool {
                 if context
                     .required_account()
@@ -210,21 +212,38 @@ impl BpsProvider {
                 if account.authentication_kind() != "oauth" {
                     continue;
                 }
-                if !context.is_diagnostic_required_account() {
-                    match self.account_catalog(&account, false).await {
+                if context.is_diagnostic_required_account() {
+                    eligible.push(account);
+                } else if eligible_catalog_account(&account) {
+                    catalog_candidates.push(account);
+                }
+            }
+            if !catalog_candidates.is_empty() {
+                let checked = futures::stream::iter(catalog_candidates.into_iter().map(
+                    |account| async move {
+                        let result = self.account_catalog(&account, false).await;
+                        (account, result)
+                    },
+                ))
+                .buffered(8)
+                .collect::<Vec<_>>()
+                .await;
+                for (account, result) in checked {
+                    match result {
                         Ok(catalog)
                             if catalog.models.iter().any(|(id, _, _)| id == model)
                                 && (!requirements.features().contains(&Feature::Vision)
                                     || catalog.images
-                                        != gateway_protocol::bps::BpsImagePolicy::Reject) => {}
-                        Ok(_) => continue,
+                                        != gateway_protocol::bps::BpsImagePolicy::Reject) =>
+                        {
+                            eligible.push(account);
+                        }
+                        Ok(_) => {}
                         Err(_) => {
                             catalog_failed = true;
-                            continue;
                         }
                     }
                 }
-                eligible.push(account);
             }
             if eligible.is_empty() && catalog_failed {
                 return Err(infrastructure());

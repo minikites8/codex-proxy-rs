@@ -97,7 +97,7 @@ impl BpsRequest {
         }
         let parallel_tools = match source.get("parallel_tool_calls") {
             Some(Value::Bool(value)) => *value,
-            None => true,
+            None | Some(Value::Null) => true,
             _ => return Err(BpsProtocolError::new("Invalid parallel_tool_calls.")),
         };
         let tools = if choice == "none" {
@@ -207,18 +207,19 @@ impl BpsRequest {
                     .filter(|value| !value.is_null())
             });
         let effort = match raw_effort {
-            None => "medium",
-            Some(Value::String(text)) => text.trim(),
+            None => "medium".to_owned(),
+            Some(Value::String(text)) => text.trim().to_ascii_lowercase(),
             Some(_) => {
                 return Err(BpsProtocolError::new(
                     "Unsupported Basispoints reasoning effort.",
                 ));
             }
         };
-        let effort = match effort {
-            "low" | "medium" | "high" | "xhigh" => effort,
-            "none" | "minimal" => "low",
-            "max" | "ultra" => "xhigh",
+        let effort = match effort.as_str() {
+            "low" | "none" | "minimal" => "low",
+            "medium" | "auto" | "default" => "medium",
+            "high" => "high",
+            "xhigh" | "max" | "ultra" => "xhigh",
             _ => {
                 return Err(BpsProtocolError::new(
                     "Unsupported Basispoints reasoning effort.",

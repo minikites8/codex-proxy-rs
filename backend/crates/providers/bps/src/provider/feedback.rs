@@ -41,12 +41,17 @@ impl BpsProvider {
                 })
                 .await
                 .map_err(|_| ()),
-            ProviderErrorKind::RateLimited | ProviderErrorKind::PermissionDenied => {
-                let delay = if kind == ProviderErrorKind::PermissionDenied {
-                    FORBIDDEN_COOLDOWN
-                } else {
+            ProviderErrorKind::RateLimited
+            | ProviderErrorKind::QuotaExhausted
+            | ProviderErrorKind::PermissionDenied => {
+                let delay = match kind {
+                    ProviderErrorKind::PermissionDenied => FORBIDDEN_COOLDOWN,
+                    // 流内明确报告额度耗尽时至少冷却 5 分钟（与后台 WHAM 额度刷新对齐），若上游给出更长退避则遵从上游
+                    ProviderErrorKind::QuotaExhausted => retry_after
+                        .unwrap_or(Duration::from_secs(300))
+                        .max(Duration::from_secs(300)),
                     // 429 不足以证明额度耗尽或凭据失效，沿用已有短暂退避
-                    retry_after.unwrap_or(Duration::from_secs(120))
+                    _ => retry_after.unwrap_or(Duration::from_secs(120)),
                 };
                 let Some(until) = now.checked_add(delay) else {
                     return;

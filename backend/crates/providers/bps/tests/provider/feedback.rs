@@ -251,3 +251,35 @@ async fn slow_down_stream_error_parses_millisecond_try_again_into_short_cooldown
     assert!(cooldown.until() >= before + Duration::from_secs(1));
     assert!(cooldown.until() <= SystemTime::now() + Duration::from_secs(5));
 }
+
+#[tokio::test]
+async fn usage_limit_stream_error_cools_account_for_at_least_five_minutes() {
+    let before = SystemTime::now();
+    let event = json!({
+        "type": "error",
+        "status": 429,
+        "error": {
+            "code": "usage_limit_reached",
+            "message": "The usage limit has been reached."
+        }
+    });
+    let (_, accounts, cooldowns, id) = fixture_with_transport(
+        429,
+        true,
+        provider_bps::BpsUpstreamTransport::Sse,
+        Some(event),
+    )
+    .await;
+    let cooldown = cooldowns.read(&id).await.unwrap().unwrap();
+    assert!(cooldown.until() >= before + Duration::from_secs(300));
+    assert!(cooldown.until() <= SystemTime::now() + Duration::from_secs(305));
+    assert_eq!(
+        accounts
+            .get_account(&id)
+            .await
+            .unwrap()
+            .unwrap()
+            .credential_state(),
+        CredentialState::Ready
+    );
+}

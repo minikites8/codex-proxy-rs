@@ -10,18 +10,27 @@ use super::content;
 pub fn messages_to_responses_request(
     request: &Map<String, Value>,
 ) -> Result<Map<String, Value>, MessageError> {
+    messages_to_responses_request_with_policy(request, false)
+}
+
+/// 按 BPS 托管工具策略转换 Messages 请求；开启省略托管工具时不再因 web_search 的 max_uses 提前拒绝
+pub fn messages_to_responses_request_with_policy(
+    request: &Map<String, Value>,
+    omit_unsupported_hosted_tools: bool,
+) -> Result<Map<String, Value>, MessageError> {
     validate_request(request)?;
-    if request
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                tool["type"]
-                    .as_str()
-                    .is_some_and(|kind| kind.starts_with("web_search_"))
-                    && !tool["max_uses"].is_null()
+    if !omit_unsupported_hosted_tools
+        && request
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| {
+                tools.iter().any(|tool| {
+                    tool["type"]
+                        .as_str()
+                        .is_some_and(|kind| kind.starts_with("web_search_"))
+                        && !tool["max_uses"].is_null()
+                })
             })
-        })
     {
         return Err(MessageError::InvalidRequest(
             "The Responses upstream cannot enforce the web search usage limit.",
