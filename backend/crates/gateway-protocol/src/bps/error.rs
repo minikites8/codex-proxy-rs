@@ -7,8 +7,8 @@ use std::borrow::Cow;
 #[error("{0}")]
 pub struct BpsProtocolError(Cow<'static, str>);
 
-// 类型名仅用于诊断，不限制请求正文或工具参数的长度
-const MAX_HISTORY_TYPE_BYTES: usize = 64;
+// 类型名与工具标识仅用于诊断，不限制请求正文或工具参数的长度
+const MAX_DIAGNOSTIC_IDENTIFIER_BYTES: usize = 64;
 
 impl BpsProtocolError {
     pub(super) const fn new(message: &'static str) -> Self {
@@ -16,25 +16,64 @@ impl BpsProtocolError {
     }
 
     pub(super) fn unsupported_history_type(kind: &str) -> Self {
-        // 拒绝回显异常类型值，避免控制字符和过长内容进入公共错误
-        let kind = if !kind.is_empty()
-            && kind.len() <= MAX_HISTORY_TYPE_BYTES
-            && kind
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        {
-            kind
-        } else {
-            "<invalid>"
-        };
+        let kind = safe_identifier(kind);
         Self(Cow::Owned(format!(
             "Unsupported Basispoints history item type '{kind}'."
         )))
     }
 
-    /// 返回仅含固定文本或经过校验的类型名的客户端提示
+    pub(super) fn unsupported_native_stream_item(kind: &str) -> Self {
+        let kind = safe_identifier(kind);
+        Self(Cow::Owned(format!(
+            "Basispoints emitted an unsupported native output item '{kind}'."
+        )))
+    }
+
+    pub(super) fn unsupported_native_output_item(kind: &str) -> Self {
+        let kind = safe_identifier(kind);
+        Self(Cow::Owned(format!(
+            "Basispoints returned an unsupported native output item '{kind}'."
+        )))
+    }
+
+    pub(super) fn unsupported_native_tool(name: &str) -> Self {
+        let name = safe_identifier(name);
+        Self(Cow::Owned(format!(
+            "Basispoints returned an unsupported native tool '{name}'."
+        )))
+    }
+
+    pub(super) fn undeclared_client_tool(name: &str) -> Self {
+        let name = safe_identifier(name);
+        Self(Cow::Owned(format!(
+            "Basispoints returned an undeclared client tool '{name}'."
+        )))
+    }
+
+    pub(super) fn schema_mismatch(name: &str) -> Self {
+        let name = safe_identifier(name);
+        Self(Cow::Owned(format!(
+            "Basispoints function arguments for '{name}' do not match the declared schema."
+        )))
+    }
+
+    /// 返回仅含固定文本或经过校验的类型名的诊断提示
     #[must_use]
     pub fn message(&self) -> &str {
         self.0.as_ref()
+    }
+}
+
+fn safe_identifier(value: &str) -> &str {
+    // 拒绝回显异常标识值，避免控制字符和过长内容进入错误文本
+    if !value.is_empty()
+        && value.len() <= MAX_DIAGNOSTIC_IDENTIFIER_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        value
+    } else {
+        "<invalid>"
     }
 }

@@ -125,9 +125,9 @@ impl BpsResponse {
                     return Ok(Vec::new());
                 }
                 Some("message" | "reasoning" | "compaction") => {}
-                _ => {
-                    return Err(BpsProtocolError::new(
-                        "Basispoints emitted an unsupported native output item.",
+                other => {
+                    return Err(BpsProtocolError::unsupported_native_stream_item(
+                        other.unwrap_or_default(),
                     ));
                 }
             }

@@ -12,7 +12,7 @@ use gateway_core::{
             outbound::{Request, Target},
         },
     },
-    error::{ProviderError, ProviderErrorKind},
+    error::{ProviderDiagnostic, ProviderError, ProviderErrorKind, RawUpstreamError},
     routing::{ProviderKind, UpstreamModelId},
     upstream::UpstreamSendState,
 };
@@ -231,6 +231,11 @@ impl GenerationRequest<'_> {
             } else {
                 IDLE_TIMEOUT
             },
+            if websocket {
+                "BPS WebSocket 握手等待超时"
+            } else {
+                "BPS HTTP 生成请求等待响应头超时"
+            },
             async {
                 self.client.execute(request).await.map_err(|error| {
                     let state = if websocket || error.is_connect() {
@@ -238,7 +243,21 @@ impl GenerationRequest<'_> {
                     } else {
                         UpstreamSendState::Ambiguous
                     };
-                    ProviderError::new(ProviderErrorKind::Transport, state)
+                    let url_redacted = error.url().is_some();
+                    let diagnostic = ProviderDiagnostic::new(if websocket {
+                        "BPS WebSocket 握手建连失败"
+                    } else {
+                        "BPS HTTP 生成请求建连或发送失败"
+                    })
+                    .with_classification("bps_connect", "basispoints_connect_failed")
+                    .with_io_cause(&error);
+                    let mut mapped = ProviderError::new(ProviderErrorKind::Transport, state)
+                        .with_diagnostic(diagnostic)
+                        .with_source(error.without_url());
+                    if url_redacted {
+                        mapped = mapped.redact_sensitive_context("request URL");
+                    }
+                    mapped
                 })
             },
         )
@@ -281,10 +300,23 @@ impl GenerationRequest<'_> {
                         Some(value.as_bytes()) == accepted.as_deref().map(str::as_bytes)
                     })
                 {
-                    return Err(protocol(UpstreamSendState::NotSent));
+                    return Err(protocol_with_diagnostic(
+                        UpstreamSendState::NotSent,
+                        "bps_ws_handshake",
+                        "basispoints_ws_upgrade_invalid",
+                        "BPS WebSocket 握手升级响应头校验失败",
+                    ));
                 }
             } else if response.status().is_success() {
-                return Err(protocol(UpstreamSendState::NotSent));
+                return Err(protocol_with_diagnostic(
+                    UpstreamSendState::NotSent,
+                    "bps_ws_handshake",
+                    "basispoints_ws_unexpected_http_status",
+                    format!(
+                        "BPS WebSocket 握手返回非 101 成功状态码 ({})",
+                        response.status().as_u16()
+                    ),
+                ));
             }
         }
         Ok(Opening { response, payload })
@@ -301,24 +333,75 @@ pub(crate) async fn events(
             let mut bytes = response.bytes_stream();
             let mut decoder = SseEventDecoder::default();
             loop {
-                let chunk = wait(&context, UpstreamSendState::Sent, IDLE_TIMEOUT, async {
-                    bytes.next().await.transpose().map_err(|_| ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::Sent))
-                }).await?;
+                let chunk = wait(
+                    &context,
+                    UpstreamSendState::Sent,
+                    IDLE_TIMEOUT,
+                    "BPS SSE 响应流空闲等待超时（120s 无数据）",
+                    async {
+                        bytes.next().await.transpose().map_err(|error| {
+                            let url_redacted = error.url().is_some();
+                            let diagnostic = ProviderDiagnostic::new("BPS SSE 响应流读取中断")
+                                .with_classification("bps_sse_read", "basispoints_sse_read_failed")
+                                .with_io_cause(&error);
+                            let mut mapped = ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::Sent)
+                                .with_diagnostic(diagnostic)
+                                .with_source(error.without_url());
+                            if url_redacted {
+                                mapped = mapped.redact_sensitive_context("request URL");
+                            }
+                            mapped
+                        })
+                    },
+                ).await?;
                 let drained = chunk.is_none();
-                let events = match chunk { Some(chunk) => decoder.push(&chunk), None => decoder.finish() }.map_err(|_| protocol(UpstreamSendState::Sent))?;
+                let events = match chunk { Some(chunk) => decoder.push(&chunk), None => decoder.finish() }.map_err(|error| {
+                    protocol_with_diagnostic(
+                        UpstreamSendState::Sent,
+                        "bps_sse_decode",
+                        "basispoints_sse_frame_invalid",
+                        "BPS SSE 帧解码失败或超出缓冲限制",
+                    )
+                    .with_source(error)
+                })?;
                 for event in events {
-                    if event.data != "[DONE]" { yield serde_json::from_str(&event.data).map_err(|_| protocol(UpstreamSendState::Sent))?; }
+                    if event.data != "[DONE]" {
+                        yield serde_json::from_str(&event.data).map_err(|_| {
+                            protocol_with_diagnostic(
+                                UpstreamSendState::Sent,
+                                "bps_sse_decode",
+                                "basispoints_sse_invalid_json",
+                                "BPS SSE 事件载荷不是合法 JSON",
+                            )
+                        })?;
+                    }
                 }
                 if drained { break; }
             }
         }));
     };
-    let upgraded = wait(&context, UpstreamSendState::NotSent, SEND_TIMEOUT, async {
-        response
-            .upgrade()
-            .await
-            .map_err(|_| protocol(UpstreamSendState::NotSent))
-    })
+    let upgraded = wait(
+        &context,
+        UpstreamSendState::NotSent,
+        SEND_TIMEOUT,
+        "BPS WebSocket 连接升级等待超时",
+        async {
+            response.upgrade().await.map_err(|error| {
+                let url_redacted = error.url().is_some();
+                let mut mapped = protocol_with_diagnostic(
+                    UpstreamSendState::NotSent,
+                    "bps_ws_handshake",
+                    "basispoints_ws_upgrade_failed",
+                    "BPS WebSocket 底层连接升级失败",
+                )
+                .with_source(error.without_url());
+                if url_redacted {
+                    mapped = mapped.redact_sensitive_context("request URL");
+                }
+                mapped
+            })
+        },
+    )
     .await?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_SSE_EVENT_BUFFER_BYTES))
@@ -328,12 +411,18 @@ pub(crate) async fn events(
         &context,
         UpstreamSendState::Ambiguous,
         SEND_TIMEOUT,
+        "BPS WebSocket 发送生成请求帧超时",
         async {
             socket
                 .send(Message::Text(payload.into()))
                 .await
-                .map_err(|_| {
+                .map_err(|error| {
+                    let diagnostic = ProviderDiagnostic::new("BPS WebSocket 发送生成请求帧失败")
+                        .with_classification("bps_ws_send", "basispoints_ws_send_failed")
+                        .with_io_cause(&error);
                     ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::Ambiguous)
+                        .with_diagnostic(diagnostic)
+                        .with_source(error)
                         .with_retry_prohibited()
                 })
         },
@@ -350,29 +439,75 @@ pub(crate) async fn events(
                 return Ok(None);
             };
             loop {
-                let message = wait(&context, UpstreamSendState::Sent, IDLE_TIMEOUT, async {
-                loop {
-                    tokio::select! {
-                        message = socket.next() => return message.transpose().map_err(|_| ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::Sent).with_retry_prohibited()),
-                        _ = ping.tick() => {
-                            tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Ping(bytes::Bytes::new()))).await
-                                .map_err(|_| ProviderError::new(ProviderErrorKind::Timeout, UpstreamSendState::Sent).with_retry_prohibited())?
-                                .map_err(|_| ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::Sent).with_retry_prohibited())?;
+                let message = wait(
+                    &context,
+                    UpstreamSendState::Sent,
+                    IDLE_TIMEOUT,
+                    "BPS WebSocket 响应流空闲等待超时（120s 无数据）",
+                    async {
+                        loop {
+                            tokio::select! {
+                                message = socket.next() => {
+                                    return message.transpose().map_err(|error| {
+                                        let diagnostic = ProviderDiagnostic::new("BPS WebSocket 响应流连接异常中断")
+                                            .with_classification("bps_ws_read", "basispoints_ws_read_failed")
+                                            .with_io_cause(&error);
+                                        ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::Sent)
+                                            .with_diagnostic(diagnostic)
+                                            .with_source(error)
+                                            .with_retry_prohibited()
+                                    });
+                                }
+                                _ = ping.tick() => {
+                                    tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Ping(bytes::Bytes::new()))).await
+                                        .map_err(|_| {
+                                            ProviderError::new(ProviderErrorKind::Timeout, UpstreamSendState::Sent)
+                                                .with_diagnostic(
+                                                    ProviderDiagnostic::new("BPS WebSocket 心跳发送超时")
+                                                        .with_classification("bps_ws_ping", "basispoints_ws_ping_timeout"),
+                                                )
+                                                .with_retry_prohibited()
+                                        })?
+                                        .map_err(|error| {
+                                            let diagnostic = ProviderDiagnostic::new("BPS WebSocket 心跳发送失败")
+                                                .with_classification("bps_ws_ping", "basispoints_ws_ping_failed")
+                                                .with_io_cause(&error);
+                                            ProviderError::new(ProviderErrorKind::Transport, UpstreamSendState::Sent)
+                                                .with_diagnostic(diagnostic)
+                                                .with_source(error)
+                                                .with_retry_prohibited()
+                                        })?;
+                                }
+                            }
                         }
-                    }
-                }
-            }).await?;
+                    },
+                ).await?;
                 let Some(message) = message else {
-                    return Err(protocol(UpstreamSendState::Sent));
+                    return Err(protocol_with_diagnostic(
+                        UpstreamSendState::Sent,
+                        "bps_ws_read",
+                        "basispoints_ws_eof",
+                        "BPS WebSocket 在收到终态事件前提前结束",
+                    ));
                 };
                 match message {
                     Message::Text(text) => {
-                        let mut event: Value = serde_json::from_str(&text)
-                            .map_err(|_| protocol(UpstreamSendState::Sent))?;
-                        let kind = event
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| protocol(UpstreamSendState::Sent))?;
+                        let mut event: Value = serde_json::from_str(&text).map_err(|_| {
+                            protocol_with_diagnostic(
+                                UpstreamSendState::Sent,
+                                "bps_ws_decode",
+                                "basispoints_ws_invalid_json",
+                                "BPS WebSocket 文本帧不是合法 JSON",
+                            )
+                        })?;
+                        let kind = event.get("type").and_then(Value::as_str).ok_or_else(|| {
+                            protocol_with_diagnostic(
+                                UpstreamSendState::Sent,
+                                "bps_ws_decode",
+                                "basispoints_ws_missing_type",
+                                "BPS WebSocket 事件缺少 type 字段",
+                            )
+                        })?;
                         match kind {
                             "basispoints.response.resume_token"
                             | "basispoints.response.metadata"
@@ -382,10 +517,24 @@ pub(crate) async fn events(
                                 ProviderErrorKind::Unavailable,
                                 UpstreamSendState::Sent,
                             )
+                            .with_diagnostic(
+                                ProviderDiagnostic::new(
+                                    "BPS 上游节点正在排空下线 (basispoints.response.server_draining)",
+                                )
+                                .with_classification("bps_ws_stream", "basispoints_server_draining"),
+                            )
                             .with_retry_prohibited())?,
                             "error" => {}
                             kind if kind.starts_with("response.") => {}
-                            _ => Err(protocol(UpstreamSendState::Sent))?,
+                            other => Err(protocol_with_diagnostic(
+                                UpstreamSendState::Sent,
+                                "bps_ws_protocol",
+                                "basispoints_ws_unknown_event",
+                                format!(
+                                    "BPS WebSocket 返回未支持的事件类型 '{}'",
+                                    safe_event_kind(other)
+                                ),
+                            ))?,
                         }
                         let terminal = matches!(
                             kind,
@@ -406,21 +555,64 @@ pub(crate) async fn events(
                         };
                         return Ok(Some((event, next)));
                     }
+                    Message::Close(frame) => {
+                        let message = match &frame {
+                            Some(frame) => format!(
+                                "BPS WebSocket 在收到终态事件前被对端关闭 (code={})",
+                                u16::from(frame.code)
+                            ),
+                            None => "BPS WebSocket 在收到终态事件前收到关闭帧".to_owned(),
+                        };
+                        let mut error = protocol_with_diagnostic(
+                            UpstreamSendState::Sent,
+                            "bps_ws_read",
+                            "basispoints_ws_closed_early",
+                            message,
+                        );
+                        if let Some(frame) = frame {
+                            let reason: String = frame.reason.chars().take(512).collect();
+                            error = error.with_raw_upstream_error(RawUpstreamError::new(
+                                json!({"close_code": u16::from(frame.code), "reason": reason})
+                                    .to_string(),
+                            ));
+                        }
+                        return Err(error);
+                    }
                     Message::Ping(_) => {
                         // tungstenite 已排队 Pong，显式 flush 防止业务流空闲时延迟回复
-                        wait(&context, UpstreamSendState::Sent, SEND_TIMEOUT, async {
-                            socket.flush().await.map_err(|_| {
-                                ProviderError::new(
-                                    ProviderErrorKind::Transport,
-                                    UpstreamSendState::Sent,
-                                )
-                                .with_retry_prohibited()
-                            })
-                        })
+                        wait(
+                            &context,
+                            UpstreamSendState::Sent,
+                            SEND_TIMEOUT,
+                            "BPS WebSocket 心跳回复刷新超时",
+                            async {
+                                socket.flush().await.map_err(|error| {
+                                    let diagnostic =
+                                        ProviderDiagnostic::new("BPS WebSocket 心跳回复刷新失败")
+                                            .with_classification(
+                                                "bps_ws_ping",
+                                                "basispoints_ws_pong_flush_failed",
+                                            )
+                                            .with_io_cause(&error);
+                                    ProviderError::new(
+                                        ProviderErrorKind::Transport,
+                                        UpstreamSendState::Sent,
+                                    )
+                                    .with_diagnostic(diagnostic)
+                                    .with_source(error)
+                                    .with_retry_prohibited()
+                                })
+                            },
+                        )
                         .await?;
                     }
                     Message::Pong(_) => {}
-                    _ => Err(protocol(UpstreamSendState::Sent))?,
+                    _ => Err(protocol_with_diagnostic(
+                        UpstreamSendState::Sent,
+                        "bps_ws_protocol",
+                        "basispoints_ws_unexpected_frame",
+                        "BPS WebSocket 返回非文本数据帧",
+                    ))?,
                 }
             }
         },
@@ -431,16 +623,50 @@ async fn wait<T>(
     context: &AttemptContext,
     state: UpstreamSendState,
     timeout: Duration,
+    timeout_message: &'static str,
     future: impl Future<Output = Result<T, ProviderError>>,
 ) -> Result<T, ProviderError> {
     tokio::select! {
         biased;
         () = context.cancellation().cancelled() => Err(ProviderError::new(ProviderErrorKind::Cancelled, state)),
-        () = context.deadline().wait() => Err(ProviderError::new(ProviderErrorKind::Timeout, state)),
-        result = tokio::time::timeout(timeout, future) => result.unwrap_or_else(|_| Err(ProviderError::new(ProviderErrorKind::Timeout, state))),
+        () = context.deadline().wait() => Err(
+            ProviderError::new(ProviderErrorKind::Timeout, state).with_diagnostic(
+                ProviderDiagnostic::new("BPS 请求达到网关截止时间")
+                    .with_classification("bps_timeout", "basispoints_request_deadline"),
+            )
+        ),
+        result = tokio::time::timeout(timeout, future) => result.unwrap_or_else(|_| Err(
+            ProviderError::new(ProviderErrorKind::Timeout, state).with_diagnostic(
+                ProviderDiagnostic::new(timeout_message)
+                    .with_classification("bps_timeout", "basispoints_stage_timeout"),
+            )
+        )),
     }
 }
 
 fn protocol(state: UpstreamSendState) -> ProviderError {
     BpsError::Protocol.execution(state).with_retry_prohibited()
+}
+
+fn protocol_with_diagnostic(
+    state: UpstreamSendState,
+    stage: &'static str,
+    code: &'static str,
+    message: impl Into<String>,
+) -> ProviderError {
+    protocol(state)
+        .with_diagnostic(ProviderDiagnostic::new(message).with_classification(stage, code))
+}
+
+fn safe_event_kind(kind: &str) -> &str {
+    if !kind.is_empty()
+        && kind.len() <= 64
+        && kind
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        kind
+    } else {
+        "<invalid>"
+    }
 }

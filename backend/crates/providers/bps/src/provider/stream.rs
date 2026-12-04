@@ -13,7 +13,10 @@ use gateway_core::{
         AttemptContext,
         provider::{NativeResponseTranslator, ProviderCallMetadata, ProviderStream},
     },
-    error::{ClientVisibleUpstreamResponse, ProviderError, ProviderErrorKind},
+    error::{
+        ClientVisibleUpstreamResponse, ProviderDiagnostic, ProviderError, ProviderErrorKind,
+        RawUpstreamError,
+    },
     event::{
         ContentItem, ContentKind, GatewayEvent, ProtocolWireEvent, ProviderEvent, ReasoningDelta,
         ResponseMeta, TextDelta, ToolCallDelta,
@@ -70,8 +73,21 @@ impl BpsProvider {
             ));
         };
         let source = Value::Object(if translator.is_some() {
-            gateway_protocol::bps::messages::messages_to_responses_request(original)
-                .map_err(|_| BpsError::Protocol.execution(UpstreamSendState::NotSent))?
+            gateway_protocol::bps::messages::messages_to_responses_request(original).map_err(
+                |error| {
+                    BpsError::Protocol
+                        .execution(UpstreamSendState::NotSent)
+                        .with_diagnostic(
+                            ProviderDiagnostic::new(format!("BPS Messages 请求转换失败：{error}"))
+                                .with_classification(
+                                    "bps_request_prepare",
+                                    "basispoints_messages_request_invalid",
+                                ),
+                        )
+                        .with_source(error)
+                        .with_retry_prohibited()
+                },
+            )?
         } else {
             original.clone()
         });
@@ -215,16 +231,26 @@ impl BpsProvider {
                         .map(|value| value.as_bytes().to_vec());
                     let state = if payload.is_some() { UpstreamSendState::NotSent } else { UpstreamSendState::Sent };
                     let body = read_error_body(response, state).await?;
-                    let usage = serde_json::from_slice::<Value>(&body)
-                        .ok()
-                        .and_then(|value| response_usage(&value));
+                    let parsed = serde_json::from_slice::<Value>(&body).ok();
+                    let usage = parsed.as_ref().and_then(response_usage);
+                    let diagnostic = http_error_diagnostic(status.as_u16(), parsed.as_ref());
+                    let raw = (!body.is_empty()).then(|| {
+                        RawUpstreamError::new(
+                            String::from_utf8_lossy(&body[..body.len().min(16 * 1024)])
+                                .into_owned(),
+                        )
+                    });
                     let mut error = BpsError::Upstream(status.as_u16())
                         .execution(state)
+                        .with_diagnostic(diagnostic)
                         .with_client_visible_upstream_response(ClientVisibleUpstreamResponse::new(
                             status.as_u16(),
                             content_type,
                             body,
                         ));
+                    if let Some(raw) = raw {
+                        error = error.with_raw_upstream_error(raw);
+                    }
                     let mut facts = ProviderEvent::observation(observation.snapshot());
                     if let Some(usage) = usage {
                         facts = ProviderEvent::canonical(GatewayEvent::Usage(usage));
@@ -252,19 +278,38 @@ impl BpsProvider {
                         let (kind,status)=stream_failure(&value);
                         let retry_after=value.pointer("/response/error/headers/retry-after").or_else(||value.pointer("/error/headers/retry-after")).and_then(Value::as_str).and_then(gateway_protocol::http::parse_retry_after_seconds).map(Duration::from_secs);
                         self.record_failure(&account,&context,kind,retry_after).await;
-                        let value=bridge.event(value).map_err(|_|BpsError::Protocol.execution(UpstreamSendState::Sent))?.pop().ok_or_else(||BpsError::Protocol.execution(UpstreamSendState::Sent))?;
+                        let (diagnostic,raw)=stream_failure_diagnostic(&value,status);
+                        let value=bridge.event(value).map_err(|error| {
+                            BpsError::Protocol
+                                .execution(UpstreamSendState::Sent)
+                                .with_diagnostic(
+                                    ProviderDiagnostic::new(format!("BPS 失败终态事件转换拒绝：{}",error.message()))
+                                        .with_classification("bps_response_bridge","basispoints_response_invalid"),
+                                )
+                                .with_source(error)
+                                .with_retry_prohibited()
+                        })?.pop().ok_or_else(||BpsError::Protocol.execution(UpstreamSendState::Sent))?;
                         let mut facts=canonical.event(value)?;
                         facts.attach_observation(observation.snapshot());
-                        let mut error=ProviderError::new(kind,UpstreamSendState::Sent).with_atomic_client_events(vec![facts]).with_retry_prohibited();
+                        let mut error=ProviderError::new(kind,UpstreamSendState::Sent)
+                            .with_diagnostic(diagnostic)
+                            .with_raw_upstream_error(raw)
+                            .with_atomic_client_events(vec![facts])
+                            .with_retry_prohibited();
                         if let Some(status)=status {error=error.with_status(status);}
                         if let Some(delay)=retry_after {error=error.with_retry_after(delay);}
                         Err::<Vec<Value>,_>(error)?
                     } else {
                         let usage=response_usage(&value);
                         bridge.event(value).map_err(|error| {
-                            // 协议错误只含安全原因，不记录原始事件、工具输入或凭据
+                            // 仅写入管理端诊断与日志，不设置 client_visible_upstream_error 以免暴露给客户端
                             tracing::warn!(provider="bps",stage="bridge_protocol_conversion",reason=%error,"BPS response conversion rejected");
-                            let error=ProviderError::new(ProviderErrorKind::Protocol,UpstreamSendState::Sent).with_source(error).with_retry_prohibited();
+                            let diagnostic=ProviderDiagnostic::new(format!("BPS 响应转换拒绝：{}",error.message()))
+                                .with_classification("bps_response_bridge","basispoints_response_invalid");
+                            let error=ProviderError::new(ProviderErrorKind::Protocol,UpstreamSendState::Sent)
+                                .with_diagnostic(diagnostic)
+                                .with_source(error)
+                                .with_retry_prohibited();
                             let mut facts=ProviderEvent::observation(observation.snapshot());
                             if let Some(usage)=usage {facts=ProviderEvent::canonical(GatewayEvent::Usage(usage));facts.attach_observation(observation.snapshot());}
                             error.with_atomic_client_events(vec![facts])
@@ -281,7 +326,15 @@ impl BpsProvider {
                     }
                     if terminal {break;}
             }
-            if !terminal {Err(BpsError::Protocol.execution(UpstreamSendState::Sent))?;}
+            if !terminal {
+                Err(BpsError::Protocol
+                    .execution(UpstreamSendState::Sent)
+                    .with_diagnostic(
+                        ProviderDiagnostic::new("BPS 响应流在收到终态事件前提前结束")
+                            .with_classification("bps_sse_read", "basispoints_stream_truncated"),
+                    )
+                    .with_retry_prohibited())?;
+            }
             drop(context);
         };
         let stream = ProviderStream::new(metadata, stream, lease)
@@ -361,7 +414,15 @@ impl Canonical {
         }
     }
     fn event(&mut self, event: Value) -> Result<ProviderEvent, ProviderError> {
-        let protocol = || BpsError::Protocol.execution(UpstreamSendState::Sent);
+        let protocol = || {
+            BpsError::Protocol
+                .execution(UpstreamSendState::Sent)
+                .with_diagnostic(
+                    ProviderDiagnostic::new("BPS 响应事件关键字段缺失或格式无效")
+                        .with_classification("bps_response_canonical", "basispoints_event_invalid"),
+                )
+                .with_retry_prohibited()
+        };
         let kind = event
             .get("type")
             .and_then(Value::as_str)
@@ -501,7 +562,18 @@ impl NativeResponseTranslator for MessagesTranslator {
         &mut self,
         event: &ProtocolWireEvent,
     ) -> Result<Vec<ProtocolWireEvent>, ProviderError> {
-        let error = || BpsError::Protocol.execution(UpstreamSendState::Sent);
+        let error = || {
+            BpsError::Protocol
+                .execution(UpstreamSendState::Sent)
+                .with_diagnostic(
+                    ProviderDiagnostic::new("BPS 响应事件转换为 Messages 协议失败")
+                        .with_classification(
+                            "bps_messages_translate",
+                            "basispoints_messages_response_invalid",
+                        ),
+                )
+                .with_retry_prohibited()
+        };
         let mut cancelled;
         let source =
             if event.data().get("type").and_then(Value::as_str) == Some("response.cancelled") {
@@ -649,4 +721,81 @@ fn stream_failure(event: &Value) -> (ProviderErrorKind, Option<u16>) {
         }
     };
     (kind, status)
+}
+
+fn http_error_diagnostic(status: u16, parsed: Option<&Value>) -> ProviderDiagnostic {
+    let detail = parsed.and_then(|value| value.get("error").or(Some(value)));
+    let code = detail
+        .and_then(|value| value.get("code").or_else(|| value.get("type")))
+        .and_then(Value::as_str)
+        .map(bounded_text);
+    let message = detail
+        .and_then(|value| value.get("message"))
+        .and_then(Value::as_str)
+        .map(bounded_text);
+    let summary = match (code.as_deref(), message.as_deref()) {
+        (Some(code), Some(message)) => {
+            format!("BPS 上游拒绝请求 (HTTP {status}, {code}): {message}")
+        }
+        (Some(code), None) => format!("BPS 上游拒绝请求 (HTTP {status}, {code})"),
+        (None, Some(message)) => format!("BPS 上游拒绝请求 (HTTP {status}): {message}"),
+        (None, None) => format!("BPS 上游拒绝请求 (HTTP {status})"),
+    };
+    ProviderDiagnostic::new(summary)
+        .with_classification("bps_upstream_http", "basispoints_http_error")
+}
+
+fn stream_failure_diagnostic(
+    event: &Value,
+    status: Option<u16>,
+) -> (ProviderDiagnostic, RawUpstreamError) {
+    let event_type = event
+        .get("type")
+        .and_then(Value::as_str)
+        .map(bounded_text)
+        .unwrap_or_else(|| "unknown".into());
+    let detail = event
+        .pointer("/response/error")
+        .or_else(|| event.get("error"));
+    let code = detail
+        .and_then(|value| value.get("code").or_else(|| value.get("type")))
+        .or_else(|| event.get("code"))
+        .and_then(Value::as_str)
+        .map(bounded_text);
+    let message = detail
+        .and_then(|value| value.get("message"))
+        .or_else(|| event.get("message"))
+        .and_then(Value::as_str)
+        .map(bounded_text);
+    let prefix = match status {
+        Some(status) => format!("BPS 上游流返回失败 ({event_type}, HTTP {status}"),
+        None => format!("BPS 上游流返回失败 ({event_type}"),
+    };
+    let summary = match (code.as_deref(), message.as_deref()) {
+        (Some(code), Some(message)) => format!("{prefix}, {code}): {message}"),
+        (Some(code), None) => format!("{prefix}, {code})"),
+        (None, Some(message)) => format!("{prefix}): {message}"),
+        (None, None) => format!("{prefix})"),
+    };
+    // 仅保留错误对象与状态摘要，不把模型已生成的 output 正文写入错误详情
+    let raw = json!({
+        "type": event.get("type"),
+        "status": status.or_else(|| event.pointer("/response/status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok())),
+        "response_status": event.pointer("/response/status"),
+        "error": detail,
+    });
+    (
+        ProviderDiagnostic::new(summary)
+            .with_classification("bps_upstream_stream", "basispoints_upstream_stream_error"),
+        RawUpstreamError::new(raw.to_string()),
+    )
+}
+
+fn bounded_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|ch| !ch.is_control())
+        .take(256)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }

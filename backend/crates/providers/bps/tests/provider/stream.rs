@@ -256,7 +256,7 @@ async fn truncated_sse_fails_after_preserving_text() {
     let server = server(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")).await;
     let mut stream = stream(&server, "openai").await;
     let mut text = false;
-    let mut failed = false;
+    let mut stream_error = None;
     let mut timings = gateway_core::event::ProviderResponseTimings::default();
     while let Some(event) = stream.next().await {
         match event {
@@ -266,10 +266,18 @@ async fn truncated_sse_fails_after_preserving_text() {
                     .wire_event()
                     .is_some_and(|event| event.data()["delta"] == "partial")
             }
-            Err(_) => failed = true,
+            Err(error) => stream_error = Some(error),
         }
     }
-    assert!(text && failed);
+    let error = stream_error.expect("truncated SSE must fail");
+    assert!(text);
+    let gateway = gateway_core::error::GatewayError::from_provider(&error);
+    assert_eq!(gateway.client_message(), "Upstream service is unavailable.");
+    assert!(error.client_visible_upstream_error().is_none());
+    assert_eq!(
+        gateway.diagnostic().unwrap().code(),
+        Some("basispoints_stream_truncated")
+    );
     assert!(timings.first_event_ms.is_some());
     assert!(timings.first_token_ms.is_some());
     assert!(timings.first_text_ms.is_some());
@@ -356,7 +364,7 @@ async fn messages_source_uses_shared_native_response_conversion() {
 
 #[tokio::test]
 async fn rejected_native_tool_batch_retains_usage_without_exposing_calls() {
-    let terminal = json!({"type":"response.completed","response":{"id":"resp_rejected","status":"completed","output":[{"type":"function_call","call_id":"call_wrong","name":"run_officejs","arguments":"{\"code\":\"{\\\"name\\\":\\\"undeclared\\\",\\\"arguments\\\":{}}\"}"}],"usage":{"input_tokens":8,"output_tokens":4}}});
+    let terminal = json!({"type":"response.completed","response":{"id":"resp_rejected","status":"completed","output":[{"type":"function_call","call_id":"call_wrong","name":"run_officejs","arguments":"{\"code\":\"{\\\"name\\\":\\\"undeclared\\\",\\\"arguments\\\":{\\\"secret\\\":\\\"PRIVATE_SECRET_ARGS\\\"}}\"}"}],"usage":{"input_tokens":8,"output_tokens":4}}});
     let server = server(
         ResponseTemplate::new(200)
             .set_body_raw(format!("data: {terminal}\n\n"), "text/event-stream"),
@@ -364,6 +372,25 @@ async fn rejected_native_tool_batch_retains_usage_without_exposing_calls() {
     .await;
     let mut stream = stream(&server, "openai").await;
     let mut error = stream.next().await.unwrap().unwrap_err();
+    let gateway = gateway_core::error::GatewayError::from_provider(&error);
+    // 客户端仅收到统一脱敏提示，CPRS 管理端诊断显示具体工具拒绝原因且不含私有参数
+    assert_eq!(gateway.client_message(), "Upstream service is unavailable.");
+    assert!(gateway.client_error_code().is_none());
+    assert!(error.client_visible_upstream_error().is_none());
+    let diagnostic = gateway.diagnostic().unwrap();
+    assert_eq!(diagnostic.stage(), Some("bps_response_bridge"));
+    assert_eq!(diagnostic.code(), Some("basispoints_response_invalid"));
+    assert_eq!(
+        diagnostic.as_str(),
+        "BPS 响应转换拒绝：Basispoints returned an undeclared client tool 'undeclared'."
+    );
+    assert!(!diagnostic.as_str().contains("PRIVATE_SECRET_ARGS"));
+    assert!(
+        !error
+            .error_details()
+            .unwrap()
+            .contains("PRIVATE_SECRET_ARGS")
+    );
     let facts = error.take_atomic_client_events();
     assert_eq!(facts.len(), 1);
     assert!(facts[0].wire_event().is_none());

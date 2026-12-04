@@ -96,33 +96,88 @@ impl BpsError {
         if let Self::Upstream(status) = self {
             error = error.with_status(status);
         }
-        if let Self::Request(ref cause) = self {
-            error = error
-                .with_diagnostic(
-                    ProviderDiagnostic::new(cause.message())
-                        .with_classification("bps_request_prepare", "basispoints_request_invalid"),
-                )
-                .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-                    cause.message(),
-                    Some("basispoints_request_invalid".into()),
-                    Some("invalid_request_error".into()),
-                ))
-                .with_retry_prohibited();
-        }
-        if matches!(self, Self::InvalidImage) {
-            const MESSAGE: &str =
-                "Invalid or unsupported Basispoints image format, reference, or size.";
-            error = error
-                .with_diagnostic(
-                    ProviderDiagnostic::new(MESSAGE)
-                        .with_classification("bps_request_prepare", "basispoints_image_invalid"),
-                )
-                .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-                    MESSAGE,
-                    Some("basispoints_image_invalid".into()),
-                    Some("invalid_request_error".into()),
-                ))
-                .with_retry_prohibited();
+        match &self {
+            Self::Request(cause) => {
+                error = error
+                    .with_diagnostic(
+                        ProviderDiagnostic::new(cause.message()).with_classification(
+                            "bps_request_prepare",
+                            "basispoints_request_invalid",
+                        ),
+                    )
+                    .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+                        cause.message(),
+                        Some("basispoints_request_invalid".into()),
+                        Some("invalid_request_error".into()),
+                    ))
+                    .with_retry_prohibited();
+            }
+            Self::InvalidImage => {
+                const MESSAGE: &str =
+                    "Invalid or unsupported Basispoints image format, reference, or size.";
+                error =
+                    error
+                        .with_diagnostic(ProviderDiagnostic::new(MESSAGE).with_classification(
+                            "bps_request_prepare",
+                            "basispoints_image_invalid",
+                        ))
+                        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+                            MESSAGE,
+                            Some("basispoints_image_invalid".into()),
+                            Some("invalid_request_error".into()),
+                        ))
+                        .with_retry_prohibited();
+            }
+            // 其余运行期与协议错误仅写入管理端诊断，不向客户端暴露内部适配细节
+            Self::Configuration => {
+                error = error.with_diagnostic(
+                    ProviderDiagnostic::new("BPS 服务地址或代理配置无效")
+                        .with_classification("bps_config", "basispoints_config_invalid"),
+                );
+            }
+            Self::Connection => {
+                error = error.with_diagnostic(
+                    ProviderDiagnostic::new("BPS 账号连接设置无效")
+                        .with_classification("bps_config", "basispoints_connection_invalid"),
+                );
+            }
+            Self::Credential | Self::CredentialExpired | Self::Authorization => {
+                error = error.with_diagnostic(
+                    ProviderDiagnostic::new("BPS 账号凭据无效或已过期")
+                        .with_classification("bps_auth", "basispoints_credential_invalid"),
+                );
+            }
+            Self::Busy => {
+                error = error.with_diagnostic(
+                    ProviderDiagnostic::new("BPS 账号状态更新繁忙")
+                        .with_classification("bps_state", "basispoints_busy"),
+                );
+            }
+            Self::Unavailable => {
+                error = error.with_diagnostic(
+                    ProviderDiagnostic::new("BPS 本地依赖或出站客户端不可用")
+                        .with_classification("bps_transport", "basispoints_dependency_unavailable"),
+                );
+            }
+            Self::Upstream(status) => {
+                error = error.with_diagnostic(
+                    ProviderDiagnostic::new(format!("BPS 上游拒绝请求 (HTTP {status})"))
+                        .with_classification("bps_upstream_http", "basispoints_http_error"),
+                );
+            }
+            Self::QuotaUpstream(status) => {
+                error = error.with_diagnostic(
+                    ProviderDiagnostic::new(format!("BPS 额度查询被拒绝 (HTTP {status})"))
+                        .with_classification("bps_quota", "basispoints_quota_http_error"),
+                );
+            }
+            Self::Protocol => {
+                error = error.with_diagnostic(
+                    ProviderDiagnostic::new("BPS 响应协议校验失败")
+                        .with_classification("bps_protocol", "basispoints_protocol_error"),
+                );
+            }
+            Self::Worker(_) => {}
         }
         error
     }

@@ -439,14 +439,44 @@ async fn handshake_rejection_preserves_original_error_without_sending_generation
 
 #[tokio::test]
 async fn websocket_rejects_truncation_draining_and_invalid_frames() {
-    for message in [
-        Message::Close(None),
-        Message::Text("invalid JSON".into()),
-        Message::Binary(bytes::Bytes::from_static(b"binary")),
-        Message::Text(
-            json!({"type":"basispoints.response.server_draining"})
-                .to_string()
-                .into(),
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    for (message, expected_code, expected_snippet) in [
+        (
+            Message::Close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "pod draining".into(),
+            })),
+            "basispoints_ws_closed_early",
+            "code=1001",
+        ),
+        (
+            Message::Text("invalid JSON".into()),
+            "basispoints_ws_invalid_json",
+            "不是合法 JSON",
+        ),
+        (
+            Message::Binary(bytes::Bytes::from_static(b"binary")),
+            "basispoints_ws_unexpected_frame",
+            "非文本数据帧",
+        ),
+        (
+            Message::Text(
+                json!({"type":"basispoints.response.server_draining"})
+                    .to_string()
+                    .into(),
+            ),
+            "basispoints_server_draining",
+            "server_draining",
+        ),
+        (
+            Message::Text(
+                json!({"type":"basispoints.response.unknown_control","secret":"PRIVATE_FRAME"})
+                    .to_string()
+                    .into(),
+            ),
+            "basispoints_ws_unknown_event",
+            "basispoints.response.unknown_control",
         ),
     ] {
         let (base, listener) = server().await;
@@ -465,6 +495,22 @@ async fn websocket_rejects_truncation_draining_and_invalid_frames() {
         let error = response.next().await.unwrap().unwrap_err();
         assert_eq!(error.send_state(), UpstreamSendState::Sent);
         assert!(error.retry_is_prohibited());
+        let gateway = gateway_core::error::GatewayError::from_provider(&error);
+        // 客户端只收到通用不可用错误，具体断流或协议原因仅写入管理端诊断
+        assert_eq!(gateway.client_message(), "Upstream service is unavailable.");
+        assert!(gateway.client_error_code().is_none());
+        assert!(error.client_visible_upstream_error().is_none());
+        let diagnostic = gateway.diagnostic().unwrap();
+        assert_eq!(diagnostic.code(), Some(expected_code));
+        assert!(
+            diagnostic.as_str().contains(expected_snippet),
+            "diagnostic {:?} missing {expected_snippet}",
+            diagnostic.as_str()
+        );
+        assert!(!diagnostic.as_str().contains("PRIVATE_FRAME"));
+        if expected_code == "basispoints_ws_closed_early" {
+            assert!(error.error_details().unwrap().contains("pod draining"));
+        }
         joined(task).await;
     }
 }

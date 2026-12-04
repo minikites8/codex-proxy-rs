@@ -289,9 +289,9 @@ impl ToolCatalog {
             match item.get("type").and_then(Value::as_str) {
                 Some("message" | "reasoning" | "compaction") => continue,
                 Some("function_call") => {}
-                _ => {
-                    return Err(BpsProtocolError::new(
-                        "Basispoints returned an unsupported native output item.",
+                other => {
+                    return Err(BpsProtocolError::unsupported_native_output_item(
+                        other.unwrap_or_default(),
                     ));
                 }
             }
@@ -299,13 +299,9 @@ impl ToolCatalog {
             if !seen.insert(id.to_owned()) || (!parallel && !replays.is_empty()) {
                 return Err(BpsProtocolError::new("Invalid Basispoints tool batch."));
             }
-            if !matches!(
-                item.get("name").and_then(Value::as_str),
-                Some("run_officejs" | "functions.run_officejs")
-            ) {
-                return Err(BpsProtocolError::new(
-                    "Basispoints returned an unsupported native tool.",
-                ));
+            let native_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !matches!(native_name, "run_officejs" | "functions.run_officejs") {
+                return Err(BpsProtocolError::unsupported_native_tool(native_name));
             }
             let args = parse_object(item.get("arguments"))?;
             let summary = args
@@ -341,19 +337,15 @@ impl ToolCatalog {
                         ))?;
                     (name.to_owned(), ToolKind::Function, arguments)
                 };
-            let tool =
-                self.0
-                    .get(&name)
-                    .filter(|tool| tool.kind == kind)
-                    .ok_or(BpsProtocolError::new(
-                        "Basispoints returned an undeclared client tool.",
-                    ))?;
+            let tool = self
+                .0
+                .get(&name)
+                .filter(|tool| tool.kind == kind)
+                .ok_or_else(|| BpsProtocolError::undeclared_client_tool(&name))?;
             if let Some(validator) = &tool.validator
                 && !validator.is_valid(&payload)
             {
-                return Err(BpsProtocolError::new(
-                    "Basispoints function arguments do not match the declared schema.",
-                ));
+                return Err(BpsProtocolError::schema_mismatch(&name));
             }
             let native = item.clone();
             let mut client = json!({"type":if kind==ToolKind::Custom {"custom_tool_call"} else {"function_call"},
