@@ -121,7 +121,7 @@ fn unsupported_history_reports_only_a_bounded_safe_item_type() {
     let max_type = "x".repeat(64);
     let oversized_type = "x".repeat(65);
     for (kind, shown) in [
-        ("web_search_call", "web_search_call"),
+        ("file_search_call", "file_search_call"),
         ("image_generation_call", "image_generation_call"),
         ("future.item-v2", "future.item-v2"),
         (max_type.as_str(), max_type.as_str()),
@@ -149,4 +149,39 @@ fn unsupported_history_reports_only_a_bounded_safe_item_type() {
         );
         assert!(!error.to_string().contains("PRIVATE"));
     }
+}
+
+#[test]
+fn native_web_search_call_history_passes_through_by_default() {
+    let search_item = json!({
+        "type": "web_search_call",
+        "id": "ws_native",
+        "status": "completed",
+        "action": {"type": "search", "query": "rust 1.99"}
+    });
+    let request = BpsRequest::prepare(
+        &json!({
+            "input": [
+                {"role": "user", "content": "search rust"},
+                search_item,
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "found it"}]},
+                {"role": "user", "content": "tell me more"}
+            ]
+        }),
+        "model",
+        RequestIdentity {
+            task_id: "t".into(),
+            turn_id: "r".into(),
+            prompt_cache_key: None,
+        },
+        &[],
+    )
+    .unwrap();
+    assert!(
+        request.body()["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item == &search_item)
+    );
 }

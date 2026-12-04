@@ -136,7 +136,8 @@ impl BpsRequest {
                 "function_call_output" => {
                     validate_content(item.get("output"), policy.images, true)?
                 }
-                "function_call" | "reasoning" | "compaction" => {}
+                // web_search_call 为 BPS 服务端原生联网搜索项，默认透传历史；开启 omit_unsupported_hosted_tools 时已由前置策略省略
+                "function_call" | "reasoning" | "compaction" | "web_search_call" => {}
                 "configuration_update" => {
                     return Err(BpsProtocolError::new(
                         "Basispoints does not support configuration_update history. Start a new conversation with the desired reasoning effort.",

@@ -92,10 +92,7 @@ impl BpsProvider {
             original.clone()
         });
         let input = source.get("input").unwrap_or(&Value::Null);
-        let first = input
-            .as_array()
-            .and_then(|items| items.first())
-            .map_or_else(|| sanitize_identity_value(input), sanitize_identity_value);
+        let root = conversation_root(input);
         let session_cache_key = source
             .get("prompt_cache_key")
             .or_else(|| source.pointer("/client_metadata/session_id"))
@@ -104,7 +101,7 @@ impl BpsProvider {
             .filter(|value| !value.is_empty());
         let conversation = session_cache_key
             .map(Value::from)
-            .unwrap_or_else(|| first.clone());
+            .unwrap_or_else(|| root.clone());
         let scope = hash(&json!([
             account.id().as_str(),
             context.client_api_key_ref().as_str(),
@@ -114,7 +111,7 @@ impl BpsProvider {
         let turn_prefix = turn_identity_prefix(input);
         let identity = RequestIdentity {
             task_id: scope.clone(),
-            turn_id: hash(&json!([scope, turn_prefix])),
+            turn_id: hash(&json!([scope, &turn_prefix])),
             prompt_cache_key: session_cache_key.map(|_| format!("bps-{scope}")),
         };
         let replays = self.replays(&scope);
@@ -186,47 +183,69 @@ impl BpsProvider {
             } else {
                 prepared
             };
-            let body = prepared.body().clone();
+            let mut body = prepared.body().clone();
             let mut bridge = BpsResponse::new(prepared);
-            let request = transport::GenerationRequest {
-                client: &client,
-                url,
-                transport,
-                body,
-                headers: &headers,
-                credential: &credential,
-                context: &context,
-                provider: &self.kind,
-                model: &model,
-                account: &account,
-            };
-            let transport::Opening { response, payload } = request.open().await?;
-            let status = response.status();
-            let mut observation = observation::Observation::new(
-                context.timing_started_at(), response_transport, status.as_u16(),
-            );
-            let quota_observed_at = SystemTime::now();
-            // 额度头在流消费前落库，正文失败也不能丢失已经收到的明确额度事实
-            if context
-                .account_eligibility()
-                .allows_account_state_mutation(account.enabled())
-            {
-                match tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.observe_quota_headers(&account, response.headers(), quota_observed_at),
-                )
-                .await
+            let mut emitted_any = false;
+            let mut retried_concurrent_turn = false;
+            let mut force_fresh_task_id = false;
+            'attempt: loop {
+                let (task_id, task_guard) = if force_fresh_task_id {
+                    self.acquire_fresh_task_id(account.id().as_str())
+                } else {
+                    self.acquire_task_id(account.id().as_str(), &scope)
+                };
+                if body.pointer("/metadata/task_id").and_then(Value::as_str)
+                    != Some(task_id.as_str())
+                    && let Some(meta) = body.get_mut("metadata").and_then(Value::as_object_mut)
                 {
-                    Ok(Ok(())) => {}
-                    _ => tracing::warn!(
-                        provider = "bps",
-                        stage = "quota_observation",
-                        "BPS quota observation could not be persisted"
-                    ),
+                    meta.insert("task_id".into(), Value::String(task_id.clone()));
+                    meta.insert(
+                        "turn_id".into(),
+                        Value::String(hash(&json!([task_id, &turn_prefix]))),
+                    );
                 }
-            }
-            let response =
-                if !status.is_success() && !(payload.is_some() && status == reqwest::StatusCode::SWITCHING_PROTOCOLS) {
+                let request = transport::GenerationRequest {
+                    client: &client,
+                    url: url.clone(),
+                    transport,
+                    body: body.clone(),
+                    headers: &headers,
+                    credential: &credential,
+                    context: &context,
+                    provider: &self.kind,
+                    model: &model,
+                    account: &account,
+                };
+                let transport::Opening { response, payload } = request.open().await?;
+                let status = response.status();
+                let mut observation = observation::Observation::new(
+                    context.timing_started_at(),
+                    response_transport.clone(),
+                    status.as_u16(),
+                );
+                let quota_observed_at = SystemTime::now();
+                // 额度头在流消费前落库，正文失败也不能丢失已经收到的明确额度事实
+                if context
+                    .account_eligibility()
+                    .allows_account_state_mutation(account.enabled())
+                {
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        self.observe_quota_headers(&account, response.headers(), quota_observed_at),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        _ => tracing::warn!(
+                            provider = "bps",
+                            stage = "quota_observation",
+                            "BPS quota observation could not be persisted"
+                        ),
+                    }
+                }
+                let response = if !status.is_success()
+                    && !(payload.is_some() && status == reqwest::StatusCode::SWITCHING_PROTOCOLS)
+                {
                     let retry_after = response
                         .headers()
                         .get(reqwest::header::RETRY_AFTER)
@@ -237,9 +256,29 @@ impl BpsProvider {
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
                         .map(|value| value.as_bytes().to_vec());
-                    let state = if payload.is_some() { UpstreamSendState::NotSent } else { UpstreamSendState::Sent };
-                    let body = read_error_body(response, state).await?;
-                    let parsed = serde_json::from_slice::<Value>(&body).ok();
+                    let state = if payload.is_some() {
+                        UpstreamSendState::NotSent
+                    } else {
+                        UpstreamSendState::Sent
+                    };
+                    let error_body = read_error_body(response, state).await?;
+                    let parsed = serde_json::from_slice::<Value>(&error_body).ok();
+                    if !emitted_any
+                        && !retried_concurrent_turn
+                        && !context.cancellation().is_cancelled()
+                        && parsed.as_ref().is_some_and(is_concurrent_turn_error)
+                    {
+                        tracing::info!(
+                            provider = "bps",
+                            stage = "concurrent_turn_retry",
+                            "BPS HTTP response reported concurrent turn before delivery; retrying with fresh task_id"
+                        );
+                        retried_concurrent_turn = true;
+                        force_fresh_task_id = true;
+                        bridge.reset();
+                        drop(task_guard);
+                        continue 'attempt;
+                    }
                     let retry_after = retry_after.or_else(|| {
                         (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
                             .then(|| parsed.as_ref().and_then(extract_try_again_delay))
@@ -247,9 +286,9 @@ impl BpsProvider {
                     });
                     let usage = parsed.as_ref().and_then(response_usage);
                     let diagnostic = http_error_diagnostic(status.as_u16(), parsed.as_ref());
-                    let raw = (!body.is_empty()).then(|| {
+                    let raw = (!error_body.is_empty()).then(|| {
                         RawUpstreamError::new(
-                            String::from_utf8_lossy(&body[..body.len().min(16 * 1024)])
+                            String::from_utf8_lossy(&error_body[..error_body.len().min(16 * 1024)])
                                 .into_owned(),
                         )
                     });
@@ -259,7 +298,7 @@ impl BpsProvider {
                         .with_client_visible_upstream_response(ClientVisibleUpstreamResponse::new(
                             status.as_u16(),
                             content_type,
-                            body,
+                            error_body,
                         ));
                     if let Some(raw) = raw {
                         error = error.with_raw_upstream_error(raw);
@@ -279,122 +318,200 @@ impl BpsProvider {
                 } else {
                     response
                 };
-            let mut upstream = transport::events(response, payload, context.clone()).await?;
-            let mut canonical = Canonical::new(model.as_str().into(), pricing);
-            let mut terminal = false;
-            while let Some(next_item) = upstream.next().await {
-                let value = match next_item {
-                    Ok(value) => value,
-                    Err(error) => {
-                        if !terminal
-                            && is_recoverable_stream_cutoff(&error)
-                            && let Ok(Some(recovered)) = bridge.recover_truncated_completion()
-                        {
-                            self.remember(&scope, bridge.replays());
-                            terminal = true;
-                            for event in recovered {
-                                let mut event = canonical.event(event)?;
-                                event.attach_observation(observation.snapshot());
-                                yield event;
+                let mut upstream = transport::events(response, payload, context.clone()).await?;
+                let mut canonical = Canonical::new(model.as_str().into(), pricing.clone());
+                let mut terminal = false;
+                while let Some(next_item) = upstream.next().await {
+                    let value = match next_item {
+                        Ok(value) => value,
+                        Err(error) => {
+                            if !terminal
+                                && is_recoverable_stream_cutoff(&error)
+                                && let Ok(Some(recovered)) = bridge.recover_truncated_completion()
+                            {
+                                self.remember(&scope, bridge.replays());
+                                terminal = true;
+                                for event in recovered {
+                                    let mut event = canonical.event(event)?;
+                                    event.attach_observation(observation.snapshot());
+                                    yield event;
+                                }
+                                break;
                             }
-                            break;
+                            Err(error)?
                         }
-                        Err(error)?
-                    }
-                };
-                let timing_changed = observation.observe(&value);
-                    let failed=matches!(value.get("type").and_then(Value::as_str),Some("error"|"response.failed"|"response.cancelled"))
-                        || (value.get("type").and_then(Value::as_str)==Some("response.completed") && (matches!(value.pointer("/response/status").and_then(Value::as_str),Some("failed"|"cancelled")) || value.pointer("/response/error").is_some_and(|error|!error.is_null())));
-                    let events=if failed {
-                        let (kind,status)=stream_failure(&value);
-                        let retry_after=value.pointer("/response/error/headers/retry-after").or_else(||value.pointer("/error/headers/retry-after")).and_then(Value::as_str).and_then(gateway_protocol::http::parse_retry_after_seconds).map(Duration::from_secs).or_else(|| {
-                            (kind == ProviderErrorKind::RateLimited)
-                                .then(|| extract_try_again_delay(&value))
-                                .flatten()
-                        });
-                        self.record_failure(&account,&context,kind,retry_after).await;
-                        let (diagnostic,raw)=stream_failure_diagnostic(&value,status);
-                        let value=bridge.event(value).map_err(|error| {
-                            BpsError::Protocol
-                                .execution(UpstreamSendState::Sent)
-                                .with_diagnostic(
-                                    ProviderDiagnostic::new(format!("BPS 失败终态事件转换拒绝：{}",error.message()))
-                                        .with_classification("bps_response_bridge","basispoints_response_invalid"),
-                                )
-                                .with_source(error)
-                                .with_retry_prohibited()
-                        })?.pop().ok_or_else(||BpsError::Protocol.execution(UpstreamSendState::Sent))?;
-                        let mut facts=canonical.event(value)?;
+                    };
+                    let timing_changed = observation.observe(&value);
+                    let failed = matches!(
+                        value.get("type").and_then(Value::as_str),
+                        Some("error" | "response.failed" | "response.cancelled")
+                    ) || (value.get("type").and_then(Value::as_str)
+                        == Some("response.completed")
+                        && (matches!(
+                            value.pointer("/response/status").and_then(Value::as_str),
+                            Some("failed" | "cancelled")
+                        ) || value
+                            .pointer("/response/error")
+                            .is_some_and(|error| !error.is_null())));
+                    let events = if failed {
+                        if !emitted_any
+                            && !retried_concurrent_turn
+                            && !context.cancellation().is_cancelled()
+                            && is_concurrent_turn_error(&value)
+                        {
+                            tracing::info!(
+                                provider = "bps",
+                                stage = "concurrent_turn_retry",
+                                "BPS stream reported concurrent turn before delivery; retrying with fresh task_id"
+                            );
+                            retried_concurrent_turn = true;
+                            force_fresh_task_id = true;
+                            bridge.reset();
+                            drop(task_guard);
+                            continue 'attempt;
+                        }
+                        let (kind, status) = stream_failure(&value);
+                        let retry_after = value
+                            .pointer("/response/error/headers/retry-after")
+                            .or_else(|| value.pointer("/error/headers/retry-after"))
+                            .and_then(Value::as_str)
+                            .and_then(gateway_protocol::http::parse_retry_after_seconds)
+                            .map(Duration::from_secs)
+                            .or_else(|| {
+                                (kind == ProviderErrorKind::RateLimited)
+                                    .then(|| extract_try_again_delay(&value))
+                                    .flatten()
+                            });
+                        self.record_failure(&account, &context, kind, retry_after)
+                            .await;
+                        let (diagnostic, raw) = stream_failure_diagnostic(&value, status);
+                        let value = bridge
+                            .event(value)
+                            .map_err(|error| {
+                                BpsError::Protocol
+                                    .execution(UpstreamSendState::Sent)
+                                    .with_diagnostic(
+                                        ProviderDiagnostic::new(format!(
+                                            "BPS 失败终态事件转换拒绝：{}",
+                                            error.message()
+                                        ))
+                                        .with_classification(
+                                            "bps_response_bridge",
+                                            "basispoints_response_invalid",
+                                        ),
+                                    )
+                                    .with_source(error)
+                                    .with_retry_prohibited()
+                            })?
+                            .pop()
+                            .ok_or_else(|| BpsError::Protocol.execution(UpstreamSendState::Sent))?;
+                        let mut facts = canonical.event(value)?;
                         facts.attach_observation(observation.snapshot());
-                        let mut error=ProviderError::new(kind,UpstreamSendState::Sent)
+                        let mut error = ProviderError::new(kind, UpstreamSendState::Sent)
                             .with_diagnostic(diagnostic)
                             .with_raw_upstream_error(raw)
                             .with_atomic_client_events(vec![facts])
                             .with_retry_prohibited();
-                        if let Some(status)=status {error=error.with_status(status);}
-                        if let Some(delay)=retry_after {error=error.with_retry_after(delay);}
-                        Err::<Vec<Value>,_>(error)?
+                        if let Some(status) = status {
+                            error = error.with_status(status);
+                        }
+                        if let Some(delay) = retry_after {
+                            error = error.with_retry_after(delay);
+                        }
+                        Err::<Vec<Value>, _>(error)?
                     } else {
-                        let usage=response_usage(&value);
+                        let usage = response_usage(&value);
                         bridge.event(value).map_err(|error| {
                             // 仅写入管理端诊断与日志，不设置 client_visible_upstream_error 以免暴露给客户端
-                            tracing::warn!(provider="bps",stage="bridge_protocol_conversion",reason=%error,"BPS response conversion rejected");
-                            let diagnostic=ProviderDiagnostic::new(format!("BPS 响应转换拒绝：{}",error.message()))
-                                .with_classification("bps_response_bridge","basispoints_response_invalid");
-                            let error=ProviderError::new(ProviderErrorKind::Protocol,UpstreamSendState::Sent)
-                                .with_diagnostic(diagnostic)
-                                .with_source(error)
-                                .with_retry_prohibited();
-                            let mut facts=ProviderEvent::observation(observation.snapshot());
-                            if let Some(usage)=usage {facts=ProviderEvent::canonical(GatewayEvent::Usage(usage));facts.attach_observation(observation.snapshot());}
-                            error.with_atomic_client_events(vec![facts])
-                        })?
-                    };
-                    if bridge.is_terminal() {self.remember(&scope,bridge.replays());terminal=true;}
-                    if events.is_empty() && timing_changed {
-                        yield ProviderEvent::observation(observation.snapshot());
-                    }
-                    for event in events {
-                        let mut event = canonical.event(event)?;
-                        event.attach_observation(observation.snapshot());
-                        yield event;
-                    }
-                    if terminal {break;}
-            }
-            if !terminal {
-                if let Some(recovered) = bridge.recover_truncated_completion().map_err(|error| {
-                    ProviderError::new(ProviderErrorKind::Protocol, UpstreamSendState::Sent)
-                        .with_diagnostic(
-                            ProviderDiagnostic::new(format!(
+                            tracing::warn!(
+                                provider = "bps",
+                                stage = "bridge_protocol_conversion",
+                                reason = %error,
+                                "BPS response conversion rejected"
+                            );
+                            let diagnostic = ProviderDiagnostic::new(format!(
                                 "BPS 响应转换拒绝：{}",
                                 error.message()
                             ))
                             .with_classification(
                                 "bps_response_bridge",
                                 "basispoints_response_invalid",
-                            ),
-                        )
-                        .with_source(error)
-                        .with_retry_prohibited()
-                })? {
-                    self.remember(&scope, bridge.replays());
-                    for event in recovered {
+                            );
+                            let error = ProviderError::new(
+                                ProviderErrorKind::Protocol,
+                                UpstreamSendState::Sent,
+                            )
+                            .with_diagnostic(diagnostic)
+                            .with_source(error)
+                            .with_retry_prohibited();
+                            let mut facts = ProviderEvent::observation(observation.snapshot());
+                            if let Some(usage) = usage {
+                                facts = ProviderEvent::canonical(GatewayEvent::Usage(usage));
+                                facts.attach_observation(observation.snapshot());
+                            }
+                            error.with_atomic_client_events(vec![facts])
+                        })?
+                    };
+                    if bridge.is_terminal() {
+                        self.remember(&scope, bridge.replays());
+                        terminal = true;
+                    }
+                    if events.is_empty() && timing_changed {
+                        emitted_any = true;
+                        yield ProviderEvent::observation(observation.snapshot());
+                    }
+                    for event in events {
                         let mut event = canonical.event(event)?;
                         event.attach_observation(observation.snapshot());
+                        emitted_any = true;
                         yield event;
                     }
-                } else {
-                    Err(BpsError::Protocol
-                        .execution(UpstreamSendState::Sent)
-                        .with_diagnostic(
-                            ProviderDiagnostic::new("BPS 响应流在收到终态事件前提前结束")
-                                .with_classification(
-                                    "bps_sse_read",
-                                    "basispoints_stream_truncated",
-                                ),
-                        )
-                        .with_retry_prohibited())?;
+                    if terminal {
+                        break;
+                    }
                 }
+                if !terminal {
+                    if let Some(recovered) =
+                        bridge.recover_truncated_completion().map_err(|error| {
+                            ProviderError::new(
+                                ProviderErrorKind::Protocol,
+                                UpstreamSendState::Sent,
+                            )
+                            .with_diagnostic(
+                                ProviderDiagnostic::new(format!(
+                                    "BPS 响应转换拒绝：{}",
+                                    error.message()
+                                ))
+                                .with_classification(
+                                    "bps_response_bridge",
+                                    "basispoints_response_invalid",
+                                ),
+                            )
+                            .with_source(error)
+                            .with_retry_prohibited()
+                        })?
+                    {
+                        self.remember(&scope, bridge.replays());
+                        for event in recovered {
+                            let mut event = canonical.event(event)?;
+                            event.attach_observation(observation.snapshot());
+                            yield event;
+                        }
+                    } else {
+                        Err(BpsError::Protocol
+                            .execution(UpstreamSendState::Sent)
+                            .with_diagnostic(
+                                ProviderDiagnostic::new("BPS 响应流在收到终态事件前提前结束")
+                                    .with_classification(
+                                        "bps_sse_read",
+                                        "basispoints_stream_truncated",
+                                    ),
+                            )
+                            .with_retry_prohibited())?;
+                    }
+                }
+                drop(task_guard);
+                break 'attempt;
             }
             drop(context);
         };
@@ -449,6 +566,115 @@ impl BpsProvider {
             bytes -= entries.remove(0).bytes;
         }
     }
+
+    fn acquire_task_id(
+        self: &Arc<Self>,
+        account_id: &str,
+        preferred: &str,
+    ) -> (String, ActiveTaskGuard) {
+        let mut active = self
+            .active_tasks
+            .lock()
+            .expect("BPS active_tasks lock poisoned");
+        let preferred_key = format!("{account_id}:{preferred}");
+        if active.insert(preferred_key.clone()) {
+            return (
+                preferred.to_owned(),
+                ActiveTaskGuard {
+                    provider: Arc::clone(self),
+                    key: preferred_key,
+                },
+            );
+        }
+        // 同账号同会话已有在途 turn 时为并发请求分配独立 task_id，避免触发 basispoints_concurrent_turn
+        let fallback = format!("bps-task-{}", uuid::Uuid::new_v4().simple());
+        let fallback_key = format!("{account_id}:{fallback}");
+        active.insert(fallback_key.clone());
+        (
+            fallback,
+            ActiveTaskGuard {
+                provider: Arc::clone(self),
+                key: fallback_key,
+            },
+        )
+    }
+
+    fn acquire_fresh_task_id(self: &Arc<Self>, account_id: &str) -> (String, ActiveTaskGuard) {
+        let mut active = self
+            .active_tasks
+            .lock()
+            .expect("BPS active_tasks lock poisoned");
+        let fresh = format!("bps-task-{}", uuid::Uuid::new_v4().simple());
+        let key = format!("{account_id}:{fresh}");
+        active.insert(key.clone());
+        (
+            fresh,
+            ActiveTaskGuard {
+                provider: Arc::clone(self),
+                key,
+            },
+        )
+    }
+}
+
+struct ActiveTaskGuard {
+    provider: Arc<BpsProvider>,
+    key: String,
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.provider.active_tasks.lock() {
+            active.remove(&self.key);
+        }
+    }
+}
+
+// 跳过工具目录和系统/开发者公共前缀，优先取首条 user 消息作为对话指纹，避免无 cache key 的不同会话撞成同一 task_id
+fn conversation_root(input: &Value) -> Value {
+    let Some(items) = input.as_array() else {
+        return sanitize_identity_value(input);
+    };
+    let candidate = items
+        .iter()
+        .find(|item| item.get("role").and_then(Value::as_str) == Some("user"))
+        .or_else(|| {
+            items.iter().find(|item| {
+                !matches!(
+                    item.get("type").and_then(Value::as_str),
+                    Some("additional_tools" | "tool_search_output")
+                ) && !matches!(
+                    item.get("role").and_then(Value::as_str),
+                    Some("developer" | "system")
+                )
+            })
+        })
+        .or_else(|| items.first());
+    candidate.map_or_else(|| sanitize_identity_value(input), sanitize_identity_value)
+}
+
+fn is_concurrent_turn_error(value: &Value) -> bool {
+    let detail = value
+        .pointer("/response/error")
+        .or_else(|| value.get("error"))
+        .unwrap_or(value);
+    let code = detail
+        .get("code")
+        .or_else(|| detail.get("type"))
+        .or_else(|| value.get("code"))
+        .and_then(Value::as_str);
+    if code == Some("basispoints_concurrent_turn") {
+        return true;
+    }
+    detail
+        .get("message")
+        .or_else(|| value.get("message"))
+        .and_then(Value::as_str)
+        .is_some_and(|message| {
+            message
+                .to_ascii_lowercase()
+                .contains("another turn is already running for this task")
+        })
 }
 
 fn hash(value: &Value) -> String {

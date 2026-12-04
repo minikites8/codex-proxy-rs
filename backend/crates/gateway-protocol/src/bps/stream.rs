@@ -144,7 +144,7 @@ impl BpsResponse {
                     }
                     return Ok(Vec::new());
                 }
-                Some("message" | "reasoning" | "compaction") => {
+                Some("message" | "reasoning" | "compaction" | "web_search_call") => {
                     if kind == "response.output_item.added" {
                         self.items_added += 1;
                     } else if let Some(item) = event.get("item").filter(|item| item.is_object()) {
@@ -224,6 +224,16 @@ impl BpsResponse {
     pub const fn is_terminal(&self) -> bool {
         self.terminal
     }
+
+    /// 在尚未向下游交付事件前重置流转换状态，以便同请求安全重试
+    pub fn reset(&mut self) {
+        self.tool_indices.clear();
+        self.started_response = None;
+        self.items_added = 0;
+        self.finished_items.clear();
+        self.replays.clear();
+        self.terminal = false;
+    }
 }
 
 // 未成功终态不能授权客户端执行工具，错误及实际用量仍原样保留
@@ -235,7 +245,7 @@ fn withhold_native_tools(event: &mut Value) {
         output.retain(|item| {
             matches!(
                 item.get("type").and_then(Value::as_str),
-                Some("message" | "reasoning" | "compaction")
+                Some("message" | "reasoning" | "compaction" | "web_search_call")
             )
         });
     }

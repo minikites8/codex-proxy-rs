@@ -282,8 +282,8 @@ async fn request_rejections_preserve_safe_reasons_in_management_diagnostics() {
             "basispoints_request_invalid",
         ),
         (
-            json!({"input":[{"type":"web_search_call","content":"PRIVATE_REQUEST_TEXT","encrypted_content":"PRIVATE_REQUEST_TEXT"}]}),
-            "Unsupported Basispoints history item type 'web_search_call'.",
+            json!({"input":[{"type":"file_search_call","content":"PRIVATE_REQUEST_TEXT","encrypted_content":"PRIVATE_REQUEST_TEXT"}]}),
+            "Unsupported Basispoints history item type 'file_search_call'.",
             "basispoints_request_invalid",
         ),
         (

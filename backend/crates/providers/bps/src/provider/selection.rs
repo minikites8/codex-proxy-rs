@@ -61,6 +61,7 @@ pub(crate) struct BpsProvider {
     pub(crate) catalogs: RwLock<BTreeMap<ProviderAccountId, CatalogEntry>>,
     pub(crate) generation: AtomicU64,
     pub(crate) replay: Mutex<Vec<ReplayEntry>>,
+    pub(crate) active_tasks: Mutex<BTreeSet<String>>,
     waiting: ConcurrencyWaitQueue<ProviderAccountId>,
 }
 
@@ -73,6 +74,7 @@ impl BpsProvider {
             catalogs: RwLock::new(BTreeMap::new()),
             generation: AtomicU64::new(1),
             replay: Mutex::new(Vec::new()),
+            active_tasks: Mutex::new(BTreeSet::new()),
             waiting: ConcurrencyWaitQueue::default(),
         }
     }

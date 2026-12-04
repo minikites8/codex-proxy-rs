@@ -322,7 +322,7 @@ impl ToolCatalog {
                 ));
             }
             match item.get("type").and_then(Value::as_str) {
-                Some("message" | "reasoning" | "compaction") => continue,
+                Some("message" | "reasoning" | "compaction" | "web_search_call") => continue,
                 Some("function_call") => {}
                 other => {
                     return Err(BpsProtocolError::unsupported_native_output_item(

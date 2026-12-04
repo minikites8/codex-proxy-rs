@@ -236,7 +236,86 @@ fn namespaced_custom_call_preserves_raw_input() {
 #[test]
 fn unknown_native_output_items_are_rejected_before_delivery() {
     let mut bridge = BpsResponse::new(request());
-    assert!(bridge.event(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_private"}})).is_err());
+    assert!(
+        bridge
+            .event(json!({"type":"response.output_item.added","output_index":0,"item":{"type":"computer_call","id":"cc_private"}}))
+            .is_err()
+    );
+    assert!(
+        bridge
+            .event(json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"image_generation_call","id":"ig_private"}]}}))
+            .is_err()
+    );
+}
+
+#[test]
+fn native_web_search_call_passes_through_and_reset_clears_stream_state() {
+    let mut bridge = BpsResponse::new(request());
+    let search_added = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"in_progress"}});
+    let searching =
+        json!({"type":"response.web_search_call.searching","output_index":0,"item_id":"ws_1"});
+    let search_done = json!({"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"rust"}}});
+    assert_eq!(
+        bridge.event(search_added.clone()).unwrap(),
+        vec![search_added]
+    );
+    assert_eq!(bridge.event(searching.clone()).unwrap(), vec![searching]);
+    assert_eq!(
+        bridge.event(search_done.clone()).unwrap(),
+        vec![search_done]
+    );
+
+    let native_call = json!({
+        "type":"function_call",
+        "id":"fc_after_search",
+        "call_id":"call_after_search",
+        "name":"run_officejs",
+        "arguments":json!({"code":json!({"name":"shell","arguments":{"cmd":"pwd"}}).to_string()}).to_string()
+    });
+    assert!(
+        bridge
+            .event(json!({"type":"response.output_item.added","output_index":1,"item":native_call}))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        bridge
+            .event(json!({"type":"response.output_item.done","output_index":1,"item":native_call}))
+            .unwrap()
+            .is_empty()
+    );
+    let completed = bridge
+        .event(json!({
+            "type":"response.completed",
+            "response":{
+                "id":"resp_ws",
+                "status":"completed",
+                "output":[
+                    {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"search","query":"rust"}},
+                    native_call
+                ]
+            }
+        }))
+        .unwrap();
+    assert_eq!(completed.len(), 3);
+    assert_eq!(completed[0]["type"], "response.output_item.added");
+    assert_eq!(completed[0]["output_index"], 1);
+    assert_eq!(completed[0]["item"]["name"], "shell");
+    assert_eq!(
+        completed[2]["response"]["output"][0]["type"],
+        "web_search_call"
+    );
+    assert_eq!(completed[2]["response"]["output"][1]["name"], "shell");
+    assert!(bridge.is_terminal());
+
+    bridge.reset();
+    assert!(!bridge.is_terminal());
+    assert!(bridge.replays().is_empty());
+    assert!(
+        bridge
+            .event(json!({"type":"response.completed","response":{"id":"resp_retry","status":"completed","output":[]}}))
+            .is_ok()
+    );
 }
 
 #[test]

@@ -134,12 +134,31 @@ pub(crate) async fn stream_with_config(
     request_context: RequestAttemptContext,
     cancellation: CancellationToken,
 ) -> Result<ProviderStream, gateway_core::error::ProviderError> {
+    let provider = provider_bps::initialize(config, ports).unwrap().core;
+    execute_on_provider(
+        &provider,
+        protocol,
+        &account,
+        source,
+        request_context,
+        cancellation,
+    )
+    .await
+}
+
+async fn execute_on_provider(
+    provider: &Arc<dyn gateway_core::engine::provider::Provider>,
+    protocol: &str,
+    account: &ProviderAccount,
+    source: serde_json::Value,
+    request_context: RequestAttemptContext,
+    cancellation: CancellationToken,
+) -> Result<ProviderStream, gateway_core::error::ProviderError> {
     let kind = account.provider().clone();
     let model = source
         .get("model")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("model");
-    let provider = provider_bps::initialize(config, ports).unwrap().core;
     let operation = Operation::Generate(GenerateRequest::from_protocol_payload(
         ProtocolPayload::json_object(protocol, source.as_object().unwrap().clone()).unwrap(),
     ));
@@ -202,7 +221,7 @@ pub(crate) async fn stream_with_config(
         None,
         cancellation,
     );
-    provider
+    Arc::clone(provider)
         .execute(
             ProviderRequest::new(operation, plan.candidates()[0].clone()),
             context,
@@ -666,4 +685,450 @@ async fn cut_off_after_finished_output_item_recovers_completed_and_turn_id_stays
     assert_eq!(posted[1]["metadata"]["agent_iteration"], "2");
     assert!(posted[0]["prompt_cache_key"].as_str().is_some());
     assert_eq!(posted[0]["prompt_cache_key"], posted[1]["prompt_cache_key"]);
+}
+
+async fn test_account(
+    id: &str,
+) -> (
+    gateway_core::provider_ports::ProviderStorePorts,
+    ProviderAccount,
+) {
+    let accounts = Arc::new(crate::support::MemoryProviderAccountStore::default());
+    let account = ProviderAccount::new(
+        ProviderAccountId::new(id).unwrap(),
+        ProviderKind::new("bps").unwrap(),
+        "test".into(),
+        Some("user-test".into()),
+        "oauth".into(),
+        CredentialRevision::new(1).unwrap(),
+        None,
+    )
+    .with_profile(None, Some("workspace-test".into()), None)
+    .with_account_facts(
+        true,
+        gateway_core::account::CredentialState::Ready,
+        gateway_core::account::QuotaState::unknown(),
+        None,
+        None,
+    );
+    accounts
+        .create_account(NewProviderAccount {
+            account: account.clone(),
+            model_access: None,
+            credential: PlaintextCredential::new(
+                json!({
+                    "client_id": "app_fnr0pYvVwwFDocDumLG3H2Bp",
+                    "access_token": crate::credential::token("app_fnr0pYvVwwFDocDumLG3H2Bp")
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        })
+        .await
+        .unwrap();
+    (crate::support::ports_with(accounts), account)
+}
+
+#[tokio::test]
+async fn different_conversations_sharing_developer_prefix_get_distinct_task_ids() {
+    let completed = json!({"type":"response.completed","response":{"id":"resp_root","status":"completed","output":[]}});
+    let server = server(
+        ResponseTemplate::new(200)
+            .set_body_raw(format!("data: {completed}\n\n"), "text/event-stream"),
+    )
+    .await;
+    let (ports, account) = test_account("acct_bps_root").await;
+    for (req_id, user_prompt) in [("req_root_a", "question A"), ("req_root_b", "question B")] {
+        let mut stream = stream_with_source(
+            &server,
+            "openai",
+            ports.clone(),
+            account.clone(),
+            json!({
+                "model": "model",
+                "input": [
+                    {"type": "additional_tools", "role": "developer", "tools": []},
+                    {"role": "developer", "content": "shared system instructions"},
+                    {"role": "user", "content": user_prompt}
+                ]
+            }),
+            RequestAttemptContext::new(
+                ModelRequestId::new(req_id).unwrap(),
+                ClientApiKeyId::new("key_shared_sub2api").unwrap(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        while let Some(event) = stream.next().await {
+            event.unwrap();
+        }
+    }
+    let posted: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(posted.len(), 2);
+    assert_ne!(
+        posted[0]["metadata"]["task_id"],
+        posted[1]["metadata"]["task_id"]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_turns_in_same_session_allocate_distinct_task_ids_and_release_on_drop() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release_first_tx, release_first_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_first_rx = Arc::new(tokio::sync::Mutex::new(Some(release_first_rx)));
+    let recorded = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let recorded_server = Arc::clone(&recorded);
+    let server_task = tokio::spawn(async move {
+        let mut post_count = 0usize;
+        while post_count < 3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            if headers.starts_with("GET /basispoints/api/responses/access") {
+                let body =
+                    json!({"allowed":true,"model_catalog":{"models":[{"id":"model"}]}}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+                continue;
+            }
+            let release_rx = Arc::clone(&release_first_rx);
+            let recorded_conn = Arc::clone(&recorded_server);
+            post_count += 1;
+            let seq = post_count;
+            tokio::spawn(async move {
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+                recorded_conn.lock().await.push(body);
+                let created = json!({"type":"response.created","response":{"id":format!("resp_{seq}"),"model":"model","status":"in_progress","output":[]}});
+                let completed = json!({"type":"response.completed","response":{"id":format!("resp_{seq}"),"model":"model","status":"completed","output":[]}});
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket
+                    .write_all(format!("data: {created}\n\n").as_bytes())
+                    .await
+                    .unwrap();
+                socket.flush().await.unwrap();
+                if seq == 1
+                    && let Some(rx) = release_rx.lock().await.take()
+                {
+                    let _ = rx.await;
+                }
+                socket
+                    .write_all(format!("data: {completed}\n\n").as_bytes())
+                    .await
+                    .unwrap();
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let (ports, account) = test_account("acct_bps_active_tasks").await;
+    let provider = provider_bps::initialize(
+        provider_bps::BpsConfig {
+            base_url: format!("http://{addr}/"),
+            auth_base_url: format!("http://{addr}/"),
+            quota_base_url: format!("http://{addr}/"),
+            upstream_transport: provider_bps::BpsUpstreamTransport::Sse,
+            ..Default::default()
+        },
+        ports,
+    )
+    .unwrap()
+    .core;
+    let source = json!({
+        "model": "model",
+        "prompt_cache_key": "sess_shared",
+        "input": [{"role": "user", "content": "parallel work"}]
+    });
+
+    let mut first = execute_on_provider(
+        &provider,
+        "openai",
+        &account,
+        source.clone(),
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_conc_1").unwrap(),
+            ClientApiKeyId::new("key_bps_stream").unwrap(),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    // 拉取首事件，确保请求 1 已持有 (account, scope) 在途锁
+    first.next().await.unwrap().unwrap();
+
+    let mut second = execute_on_provider(
+        &provider,
+        "openai",
+        &account,
+        source.clone(),
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_conc_2").unwrap(),
+            ClientApiKeyId::new("key_bps_stream").unwrap(),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    while let Some(event) = second.next().await {
+        event.unwrap();
+    }
+
+    let _ = release_first_tx.send(());
+    while let Some(event) = first.next().await {
+        event.unwrap();
+    }
+    drop(first);
+
+    let mut third = execute_on_provider(
+        &provider,
+        "openai",
+        &account,
+        source,
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_conc_3").unwrap(),
+            ClientApiKeyId::new("key_bps_stream").unwrap(),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    while let Some(event) = third.next().await {
+        event.unwrap();
+    }
+    server_task.await.unwrap();
+
+    let bodies = recorded.lock().await;
+    assert_eq!(bodies.len(), 3);
+    assert_ne!(
+        bodies[0]["metadata"]["task_id"],
+        bodies[1]["metadata"]["task_id"]
+    );
+    assert!(
+        bodies[1]["metadata"]["task_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("bps-task-")
+    );
+    assert_eq!(bodies[0]["prompt_cache_key"], bodies[1]["prompt_cache_key"]);
+    // 请求 1 释放后，串行的请求 3 重新复用稳定 task_id
+    assert_eq!(
+        bodies[0]["metadata"]["task_id"],
+        bodies[2]["metadata"]["task_id"]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_turn_error_retries_once_before_delivery_only() {
+    // 场景 1：流首帧返回 basispoints_concurrent_turn，交付前透明换 task_id 重试一次并透传 web_search_call
+    let stream_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/basispoints/api/responses/access"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"allowed":true,"model_catalog":{"models":[{"id":"model"}]}})),
+        )
+        .mount(&stream_server)
+        .await;
+    let concurrent_err = json!({
+        "type": "error",
+        "error": {
+            "code": "basispoints_concurrent_turn",
+            "message": "Another turn is already running for this task."
+        }
+    });
+    let ok_stream = [
+        json!({"type":"response.created","response":{"id":"resp_retry_ok","model":"model","status":"in_progress","output":[]}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"web_search_call","id":"ws_ok","status":"in_progress"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"web_search_call","id":"ws_ok","status":"completed","action":{"type":"search","query":"bps"}}}),
+        json!({"type":"response.completed","response":{"id":"resp_retry_ok","model":"model","status":"completed","output":[{"type":"web_search_call","id":"ws_ok","status":"completed"}]}}),
+    ]
+    .iter()
+    .map(|event| format!("data: {event}\n\n"))
+    .collect::<String>();
+    Mock::given(method("POST"))
+        .and(path("/basispoints/api/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {concurrent_err}\n\n"), "text/event-stream"),
+        )
+        .up_to_n_times(1)
+        .mount(&stream_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/basispoints/api/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(ok_stream, "text/event-stream"))
+        .mount(&stream_server)
+        .await;
+
+    let (ports, account) = test_account("acct_bps_retry_stream").await;
+    let mut s = stream_with_source(
+        &stream_server,
+        "openai",
+        ports.clone(),
+        account.clone(),
+        json!({"model":"model","prompt_cache_key":"sess_retry","input":"hello"}),
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_retry_stream").unwrap(),
+            ClientApiKeyId::new("key_bps_stream").unwrap(),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let mut saw_completed = false;
+    while let Some(event) = s.next().await {
+        let event = event.unwrap();
+        saw_completed |= event
+            .canonical_facts()
+            .iter()
+            .any(|fact| matches!(fact, gateway_core::event::GatewayEvent::Completed(_)));
+    }
+    assert!(saw_completed);
+    let posted: Vec<serde_json::Value> = stream_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(posted.len(), 2);
+    assert_ne!(
+        posted[0]["metadata"]["task_id"],
+        posted[1]["metadata"]["task_id"]
+    );
+    assert_eq!(posted[0]["prompt_cache_key"], posted[1]["prompt_cache_key"]);
+
+    // 场景 2：HTTP 409 返回 basispoints_concurrent_turn，交付前透明重试一次
+    let http_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/basispoints/api/responses/access"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"allowed":true,"model_catalog":{"models":[{"id":"model"}]}})),
+        )
+        .mount(&http_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/basispoints/api/responses"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": {
+                "code": "basispoints_concurrent_turn",
+                "message": "Another turn is already running for this task."
+            }
+        })))
+        .up_to_n_times(1)
+        .mount(&http_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/basispoints/api/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                "data: {}\n\n",
+                json!({"type":"response.completed","response":{"id":"resp_http_retry","model":"model","status":"completed","output":[]}})
+            ),
+            "text/event-stream",
+        ))
+        .mount(&http_server)
+        .await;
+    let mut s = stream_with_source(
+        &http_server,
+        "openai",
+        ports.clone(),
+        account.clone(),
+        json!({"model":"model","input":"hello"}),
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_retry_http").unwrap(),
+            ClientApiKeyId::new("key_bps_stream").unwrap(),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    while let Some(event) = s.next().await {
+        event.unwrap();
+    }
+    let http_posts = http_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .count();
+    assert_eq!(http_posts, 2);
+
+    // 场景 3：已向下游交付 response.created 后的失败不再重试，避免重复 response.created
+    let post_delivery_body = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.created","response":{"id":"resp_started","model":"model","status":"in_progress","output":[]}}),
+        json!({"type":"response.failed","response":{"id":"resp_started","status":"failed","error":{"code":"basispoints_concurrent_turn","message":"Another turn is already running for this task."}}})
+    );
+    let post_server =
+        server(ResponseTemplate::new(200).set_body_raw(post_delivery_body, "text/event-stream"))
+            .await;
+    let mut s = stream_with_source(
+        &post_server,
+        "openai",
+        ports,
+        account,
+        json!({"model":"model","input":"hello"}),
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_no_retry_after_delivery").unwrap(),
+            ClientApiKeyId::new("key_bps_stream").unwrap(),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(s.next().await.unwrap().is_ok());
+    assert!(s.next().await.unwrap().is_err());
+    let post_count = post_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .count();
+    assert_eq!(post_count, 1);
 }
