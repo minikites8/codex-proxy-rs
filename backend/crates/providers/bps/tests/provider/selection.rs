@@ -275,25 +275,29 @@ fn queued_policy() -> AccountSelectionPolicy {
 async fn request_rejections_preserve_safe_reasons_in_management_diagnostics() {
     let fixture = Fixture::new(Capacity::default()).await;
     fixture.catalog(true).await;
-    for (patch, expected, code) in [
+    for (patch, expected_client, expected_diagnostic, code) in [
         (
             json!({"tools":[{"type":"web_search"}]}),
+            "Basispoints supports declared function and custom tools only.",
             "Basispoints supports declared function and custom tools only.",
             "basispoints_request_invalid",
         ),
         (
             json!({"input":[{"type":"file_search_call","content":"PRIVATE_REQUEST_TEXT","encrypted_content":"PRIVATE_REQUEST_TEXT"}]}),
             "Unsupported Basispoints history item type 'file_search_call'.",
+            "Unsupported Basispoints history item type 'file_search_call'.",
             "basispoints_request_invalid",
         ),
         (
             json!({"input":[{"type":"web_search_call\nPRIVATE_REQUEST_TEXT","content":"PRIVATE_REQUEST_TEXT"}]}),
+            "Unsupported Basispoints history item type '<invalid>'.",
             "Unsupported Basispoints history item type '<invalid>'.",
             "basispoints_request_invalid",
         ),
         (
             json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":"http://example.com/PRIVATE_REQUEST_TEXT.png"}]}]}),
             "Invalid or unsupported Basispoints image format, reference, or size.",
+            "BPS 图片校验拒绝：non_https_image_url",
             "basispoints_image_invalid",
         ),
     ] {
@@ -318,11 +322,11 @@ async fn request_rejections_preserve_safe_reasons_in_management_diagnostics() {
             gateway_core::upstream::UpstreamSendState::NotSent
         );
         let gateway = gateway_core::error::GatewayError::from_provider(&error);
-        assert_eq!(gateway.client_message(), expected);
+        assert_eq!(gateway.client_message(), expected_client);
         let diagnostic = gateway
             .diagnostic()
             .expect("management history needs the same safe rejection reason");
-        assert_eq!(diagnostic.as_str(), expected);
+        assert_eq!(diagnostic.as_str(), expected_diagnostic);
         assert_eq!(diagnostic.stage(), Some("bps_request_prepare"));
         assert_eq!(diagnostic.code(), Some(code));
         assert!(!diagnostic.as_str().contains("PRIVATE_REQUEST_TEXT"));

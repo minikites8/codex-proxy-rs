@@ -862,7 +862,7 @@ BPS 上游 WS 每轮建立独立连接，终态或请求取消后释放，不复
 
 Responses Lite 的 `input[].additional_tools` 和 `input[].tool_search_output` 读取为客户端工具目录，声明项不发送为 BPS 对话
 当轮顶层声明优先；历史同名声明采用最后一次定义，并按最终选中的 Schema 校验调用
-`configuration_update` 和默认模式下的 `item_reference` 返回明确的能力错误，不静默丢弃历史或控制指令；`compaction_trigger` 保持在输入末尾透传给 BPS 处理内联压缩
+默认模式下的 `item_reference` 返回明确的能力错误，不静默丢弃历史；`configuration_update` 提取最新推理档位覆盖顶层 `reasoning_effort` 后剥离；`compaction_trigger` 保持在输入末尾透传给 BPS 处理内联压缩
 其他未支持的历史项在错误中显示其 `type`；类型名为空、超过 64 字节或包含 ASCII 字母、数字、`_`、`-`、`.` 以外的字符时显示 `<invalid>`，不回显历史正文
 
 当前适配支持文本、推理、客户端工具、图片输入与 BPS 服务端原生 `web_search_call` 记录，不提供独立图片生成 API、其他托管工具执行、结构化输出或 `previous_response_id` 续接
@@ -872,7 +872,7 @@ Responses Lite 的 `input[].additional_tools` 和 `input[].tool_search_output` �
 
 图片输入默认开启。消息中的 inline data 图片上传到固定 BPS 附件端点后以 `file_id` 提交；工具结果中的 inline data 保持内联
 已有附件 ID 与 HTTPS 图片引用交给上游解析，网关不下载任意外部图片 URL
-内联图片接受 PNG、JPEG、WebP、GIF，每张最多 20 MiB，合计最多 32 MiB，每次最多 16 张，每张最多 6400 万像素
+内联图片按实际魔数识别 PNG、JPEG、WebP、GIF，每张最多 20 MiB，合计最多 64 MiB，每次最多 64 张，每张最多 6400 万像素，并按账号与内容哈希复用已上传附件 ID
 这些字节与像素限制用于网关可验证的内联图片；外部 HTTPS 引用与已有附件内容由上游验证
 
 兼容策略均默认关闭，可在 [BPS 连接配置](../deploy/README.md#bps-连接) 设置全局默认值，或通过账号连接设置逐项覆盖：

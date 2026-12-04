@@ -54,6 +54,12 @@ pub(crate) struct ReplayEntry {
     pub(crate) bytes: usize,
 }
 
+pub(crate) struct ImageUploadEntry {
+    pub(crate) key: String,
+    pub(crate) file_id: String,
+    pub(crate) used: Instant,
+}
+
 pub(crate) struct BpsProvider {
     pub(crate) kind: ProviderKind,
     pub(crate) config: BpsConfig,
@@ -61,6 +67,7 @@ pub(crate) struct BpsProvider {
     pub(crate) catalogs: RwLock<BTreeMap<ProviderAccountId, CatalogEntry>>,
     pub(crate) generation: AtomicU64,
     pub(crate) replay: Mutex<Vec<ReplayEntry>>,
+    pub(crate) image_uploads: Mutex<Vec<ImageUploadEntry>>,
     pub(crate) active_tasks: Mutex<BTreeSet<String>>,
     waiting: ConcurrencyWaitQueue<ProviderAccountId>,
 }
@@ -74,6 +81,7 @@ impl BpsProvider {
             catalogs: RwLock::new(BTreeMap::new()),
             generation: AtomicU64::new(1),
             replay: Mutex::new(Vec::new()),
+            image_uploads: Mutex::new(Vec::new()),
             active_tasks: Mutex::new(BTreeSet::new()),
             waiting: ConcurrencyWaitQueue::default(),
         }

@@ -507,3 +507,68 @@ async fn outbound_middleware_can_reject_attachment_before_upload_or_generation()
             ))
     );
 }
+
+#[tokio::test]
+async fn image_normalization_accepts_null_fields_object_url_mime_mismatch_whitespace_and_deduplicates()
+ {
+    let (server, accounts, account) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/basispoints/api/attachments"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"openai_file_id":"file-dedupNormalized"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // 故意把 PNG 标成 image/jpg、插入换行并去掉 '=' 填充，同时附带 null file_id 与对象形态 image_url，重复提交两张相同图只应上传一次
+    let noisy_png = format!(
+        "DATA:IMAGE/JPG;charset=utf-8;base64,\n{}\n{}",
+        &PNG[..20],
+        PNG[20..].trim_end_matches('=')
+    );
+    let source = json!({
+        "model": "model",
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_image", "file_id": null, "image_url": noisy_png},
+                {"type": "input_image", "file_id": null, "image_url": {"url": format!("data:image/jpeg;base64,{PNG}"), "detail": "high"}},
+                {"type": "input_image", "file_id": "file-existingNullUrl", "image_url": null}
+            ]
+        }]
+    });
+    let mut stream = image_stream(
+        &server,
+        "openai",
+        crate::support::ports_with(accounts),
+        account,
+        source,
+    )
+    .await
+    .unwrap();
+    while let Some(event) = stream.next().await {
+        event.unwrap();
+    }
+    let requests = server.received_requests().await.unwrap();
+    let uploads: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/basispoints/api/attachments")
+        .collect();
+    assert_eq!(uploads.len(), 1);
+    // 上传时使用魔数检测出的真实 image/png MIME，而不是被客户端标错的 image/jpg
+    assert!(
+        uploads[0]
+            .body
+            .windows(9)
+            .any(|bytes| bytes == b"image/png")
+    );
+    let generation = requests
+        .iter()
+        .find(|request| request.url.path() == "/basispoints/api/responses")
+        .unwrap();
+    let generation = String::from_utf8_lossy(&generation.body);
+    assert!(generation.contains("file-dedupNormalized"));
+    assert!(generation.contains("file-existingNullUrl"));
+    assert!(!generation.contains(PNG));
+}

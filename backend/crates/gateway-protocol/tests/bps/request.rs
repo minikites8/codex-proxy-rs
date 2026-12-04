@@ -95,21 +95,72 @@ fn rejects_capabilities_that_cannot_be_preserved() {
 
 #[test]
 fn unsupported_history_controls_report_the_specific_capability_without_dropping_it() {
-    for kind in ["configuration_update", "item_reference"] {
-        let result = BpsRequest::prepare(
-            &json!({"input":[{"role":"user","content":"PRIVATE_TASK"},{"type":kind,"reasoning":{"effort":"high"}}]}),
+    let result = BpsRequest::prepare(
+        &json!({"input":[{"role":"user","content":"PRIVATE_TASK"},{"type":"item_reference","id":"rs_1"}]}),
+        "model",
+        RequestIdentity {
+            task_id: "t".into(),
+            turn_id: "r".into(),
+            prompt_cache_key: None,
+        },
+        &[],
+    );
+    let error = result.unwrap_err();
+    assert!(error.message().contains("item_reference"));
+    assert!(!error.message().contains("PRIVATE_TASK"));
+}
+
+#[test]
+fn configuration_update_applies_latest_reasoning_effort_and_strips_control_items() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    let request = BpsRequest::prepare(
+        &json!({
+            "reasoning": {"effort": "medium"},
+            "input": [
+                {"role": "user", "content": "turn 1"},
+                {"type": "configuration_update", "reasoning": {"effort": "low"}},
+                {"type": "configuration_update", "reasoning": {"effort": "xhigh"}},
+                {"role": "user", "content": "turn 2"}
+            ]
+        }),
+        "model",
+        identity(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(request.body()["reasoning_effort"], "xhigh");
+    assert!(
+        request.body()["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item.get("type").and_then(serde_json::Value::as_str)
+                != Some("configuration_update"))
+    );
+
+    // configuration_update 中不合法的 reasoning.mode 或空 input 仍应拒绝
+    assert!(
+        BpsRequest::prepare(
+            &json!({"input": [{"type": "configuration_update", "reasoning": {"effort": "high"}}]}),
             "model",
-            RequestIdentity {
-                task_id: "t".into(),
-                turn_id: "r".into(),
-                prompt_cache_key: None,
-            },
+            identity(),
             &[],
-        );
-        let error = result.unwrap_err();
-        assert!(error.message().contains(kind));
-        assert!(!error.message().contains("PRIVATE_TASK"));
-    }
+        )
+        .is_err()
+    );
+    assert!(
+        BpsRequest::prepare(
+            &json!({"input": [{"role": "user", "content": "hi"}, {"type": "configuration_update", "reasoning": {"mode": "unsupported"}}]}),
+            "model",
+            identity(),
+            &[],
+        )
+        .is_err()
+    );
 }
 
 #[test]

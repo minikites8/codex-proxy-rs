@@ -30,7 +30,12 @@ pub(super) fn normalize_input(
     let current = input.iter().rev().find(|item| {
         !matches!(
             item.get("type").and_then(Value::as_str),
-            Some("additional_tools" | "tool_search_output" | "compaction_trigger")
+            Some(
+                "additional_tools"
+                    | "tool_search_output"
+                    | "compaction_trigger"
+                    | "configuration_update"
+            )
         )
     });
     if current.is_some_and(|item| {
@@ -236,7 +241,10 @@ pub(super) fn normalize_input(
                         && !part
                             .get("image_url")
                             .and_then(Value::as_str)
-                            .is_some_and(|url| url.starts_with("data:"))
+                            .is_some_and(|url| {
+                                url.get(..5)
+                                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+                            })
                     {
                         validate_image(
                             part.as_object()
@@ -312,6 +320,8 @@ pub(super) fn validate_image(
     }) {
         return Err(BpsProtocolError::new("Invalid Basispoints image detail."));
     }
+    let has_file_id = part.get("file_id").is_some_and(|value| !value.is_null());
+    let has_image_url = part.get("image_url").is_some_and(|value| !value.is_null());
     let file = part
         .get("file_id")
         .and_then(Value::as_str)
@@ -322,13 +332,17 @@ pub(super) fn validate_image(
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         })
-        && !part.contains_key("image_url");
+        && !has_image_url;
     let url = part
         .get("image_url")
         .and_then(Value::as_str)
-        .filter(|_| !part.contains_key("file_id"))
+        .filter(|_| !has_file_id)
         .is_some_and(|raw| {
-            if tool_output && raw.starts_with("data:image/") {
+            if tool_output
+                && raw
+                    .get(..11)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:image/"))
+            {
                 return raw
                     .split_once(";base64,")
                     .is_some_and(|(_, data)| !data.is_empty());

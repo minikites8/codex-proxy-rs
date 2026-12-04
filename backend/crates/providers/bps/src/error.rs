@@ -13,8 +13,8 @@ pub enum BpsError {
     Configuration,
     #[error("invalid BPS connection settings")]
     Connection,
-    #[error("invalid BPS image input")]
-    InvalidImage,
+    #[error("invalid BPS image input ({0})")]
+    InvalidImage(&'static str),
     #[error("invalid BPS credential")]
     Credential,
     #[error("BPS imported access token expired")]
@@ -44,7 +44,7 @@ impl BpsError {
                 ProviderAdminErrorKind::Invalid,
                 "BPS 连接设置包含不支持的字段或值",
             ),
-            Self::InvalidImage => (
+            Self::InvalidImage(_) => (
                 ProviderAdminErrorKind::Invalid,
                 "BPS 图片格式、引用或大小不受支持",
             ),
@@ -86,7 +86,7 @@ impl BpsError {
             | Self::Upstream(401) => ProviderErrorKind::Unauthorized,
             Self::Upstream(403) => ProviderErrorKind::PermissionDenied,
             Self::Upstream(429) => ProviderErrorKind::RateLimited,
-            Self::InvalidImage | Self::Request(_) | Self::Upstream(400 | 422) => {
+            Self::InvalidImage(_) | Self::Request(_) | Self::Upstream(400 | 422) => {
                 ProviderErrorKind::InvalidRequest
             }
             Self::Protocol => ProviderErrorKind::Protocol,
@@ -112,21 +112,23 @@ impl BpsError {
                     ))
                     .with_retry_prohibited();
             }
-            Self::InvalidImage => {
+            Self::InvalidImage(reason) => {
                 const MESSAGE: &str =
                     "Invalid or unsupported Basispoints image format, reference, or size.";
-                error =
-                    error
-                        .with_diagnostic(ProviderDiagnostic::new(MESSAGE).with_classification(
-                            "bps_request_prepare",
-                            "basispoints_image_invalid",
-                        ))
-                        .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
-                            MESSAGE,
-                            Some("basispoints_image_invalid".into()),
-                            Some("invalid_request_error".into()),
-                        ))
-                        .with_retry_prohibited();
+                error = error
+                    .with_diagnostic(
+                        ProviderDiagnostic::new(format!("BPS 图片校验拒绝：{reason}"))
+                            .with_classification(
+                                "bps_request_prepare",
+                                "basispoints_image_invalid",
+                            ),
+                    )
+                    .with_client_visible_upstream_error(ClientVisibleUpstreamError::new(
+                        MESSAGE,
+                        Some("basispoints_image_invalid".into()),
+                        Some("invalid_request_error".into()),
+                    ))
+                    .with_retry_prohibited();
             }
             // 其余运行期与协议错误仅写入管理端诊断，不向客户端暴露内部适配细节
             Self::Configuration => {

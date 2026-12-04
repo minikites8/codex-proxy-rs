@@ -114,6 +114,25 @@ impl BpsRequest {
                 ));
             }
         };
+        // 提取历史中最后一条 configuration_update 的推理设置覆盖顶层 reasoning_effort，并从发往 BPS 的 input 中剥离控制项
+        let mut config_reasoning: Option<Value> = None;
+        let mut had_config_update = false;
+        input.retain(|item| {
+            if item.get("type").and_then(Value::as_str) == Some("configuration_update") {
+                had_config_update = true;
+                if let Some(reasoning) = item.get("reasoning").filter(|value| value.is_object()) {
+                    config_reasoning = Some(reasoning.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if had_config_update && input.is_empty() {
+            return Err(BpsProtocolError::new(
+                "Basispoints request has no remaining input after applying configuration_update.",
+            ));
+        }
         let iteration = input
             .iter()
             .rev()
@@ -140,11 +159,6 @@ impl BpsRequest {
                 // web_search_call 和 compaction_trigger 为 BPS 服务端原生能力，默认透传；开启 omit_unsupported_hosted_tools 时历史 web_search_call 已由前置策略省略
                 "function_call" | "reasoning" | "compaction" | "web_search_call"
                 | "compaction_trigger" => {}
-                "configuration_update" => {
-                    return Err(BpsProtocolError::new(
-                        "Basispoints does not support configuration_update history. Start a new conversation with the desired reasoning effort.",
-                    ));
-                }
                 "item_reference" => {
                     return Err(BpsProtocolError::new(
                         "Basispoints requires complete history instead of item_reference.",
@@ -168,20 +182,39 @@ impl BpsRequest {
         prologue.extend(notices);
         prologue.append(&mut input);
         let reasoning = source.get("reasoning");
-        if reasoning
+        let effective_mode = config_reasoning
+            .as_ref()
             .and_then(|value| value.get("mode"))
-            .and_then(Value::as_str)
-            .is_some_and(|mode| mode != "standard")
-        {
+            .or_else(|| reasoning.and_then(|value| value.get("mode")))
+            .and_then(Value::as_str);
+        if effective_mode.is_some_and(|mode| mode != "standard") {
             return Err(BpsProtocolError::new(
                 "Basispoints does not support the requested reasoning mode.",
             ));
         }
-        let effort = reasoning
+        let raw_effort = config_reasoning
+            .as_ref()
             .and_then(|value| value.get("effort"))
-            .or_else(|| source.get("reasoning_effort"))
-            .and_then(Value::as_str)
-            .unwrap_or("medium");
+            .filter(|value| !value.is_null())
+            .or_else(|| {
+                reasoning
+                    .and_then(|value| value.get("effort"))
+                    .filter(|value| !value.is_null())
+            })
+            .or_else(|| {
+                source
+                    .get("reasoning_effort")
+                    .filter(|value| !value.is_null())
+            });
+        let effort = match raw_effort {
+            None => "medium",
+            Some(Value::String(text)) => text.trim(),
+            Some(_) => {
+                return Err(BpsProtocolError::new(
+                    "Unsupported Basispoints reasoning effort.",
+                ));
+            }
+        };
         let effort = match effort {
             "low" | "medium" | "high" | "xhigh" => effort,
             "none" | "minimal" => "low",
