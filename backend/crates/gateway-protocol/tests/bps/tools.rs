@@ -936,3 +936,94 @@ fn history_resolves_call_id_aliases_and_pairs_idless_calls_deterministically() {
         .is_err()
     );
 }
+
+#[test]
+fn normalizes_optional_nulls_case_keys_and_scalar_strings_while_reporting_safe_schema_path() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    let source = json!({
+        "input": "read file",
+        "tools": [
+            {
+                "type": "function",
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filePath": {"type": "string"},
+                        "offset": {"type": "integer"},
+                        "limit": {"type": "integer"},
+                        "follow": {"type": "boolean"}
+                    },
+                    "required": ["filePath"],
+                    "additionalProperties": false
+                }
+            }
+        ]
+    });
+    let prepared = BpsRequest::prepare(&source, "model", identity(), &[]).unwrap();
+    let mut bridge = BpsResponse::new(prepared);
+    let calls = vec![
+        // 1. GPT 按 strict 习惯填了可选 null 字段
+        json!({
+            "type": "function_call",
+            "id": "fc_nulls",
+            "call_id": "call_nulls",
+            "name": "run_officejs",
+            "arguments": json!({
+                "code": json!({"name": "read", "arguments": {"filePath": "src/main.rs", "offset": null, "limit": null}}).to_string()
+            }).to_string()
+        }),
+        // 2. snake_case 键名 + 字符串形式的整数/布尔
+        json!({
+            "type": "function_call",
+            "id": "fc_case",
+            "call_id": "call_case",
+            "name": "run_officejs",
+            "arguments": json!({
+                "code": json!({"name": "read", "arguments": {"file_path": "src/lib.rs", "offset": "10", "limit": "50", "follow": "true"}}).to_string()
+            }).to_string()
+        }),
+    ];
+    let events = bridge
+        .event(json!({"type":"response.completed","response":{"id":"resp_read","status":"completed","output":calls}}))
+        .unwrap();
+    let out = events.last().unwrap()["response"]["output"]
+        .as_array()
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    let first: Value = serde_json::from_str(out[0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(first, json!({"filePath": "src/main.rs"}));
+    let second: Value = serde_json::from_str(out[1]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        second,
+        json!({"filePath": "src/lib.rs", "offset": 10, "limit": 50, "follow": true})
+    );
+
+    // 3. 真正缺失必需字段或类型不合法时仍严格拒绝，且错误仅附带安全 Schema 路径、绝不泄露参数值
+    let rejected = BpsRequest::prepare(&source, "model", identity(), &[]).unwrap();
+    let mut bridge = BpsResponse::new(rejected);
+    let err = bridge
+        .event(json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_bad",
+                "status": "completed",
+                "output": [{
+                    "type": "function_call",
+                    "id": "fc_bad",
+                    "call_id": "call_bad",
+                    "name": "run_officejs",
+                    "arguments": json!({"code": json!({"name": "read", "arguments": {"filePath": "SECRET_PATH", "offset": "not_a_number"}}).to_string()}).to_string()
+                }]
+            }
+        }))
+        .unwrap_err();
+    assert!(err.message().contains("do not match the declared schema"));
+    assert!(err.message().contains("/properties/offset/type"));
+    assert!(!err.message().contains("SECRET_PATH"));
+    assert!(!err.message().contains("not_a_number"));
+}

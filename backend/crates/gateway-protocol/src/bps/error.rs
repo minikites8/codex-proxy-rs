@@ -50,11 +50,17 @@ impl BpsProtocolError {
         )))
     }
 
-    pub(super) fn schema_mismatch(name: &str) -> Self {
+    pub(super) fn schema_mismatch(name: &str, schema_path: Option<&str>) -> Self {
         let name = safe_identifier(name);
-        Self(Cow::Owned(format!(
-            "Basispoints function arguments for '{name}' do not match the declared schema."
-        )))
+        if let Some(path) = schema_path.and_then(safe_schema_path) {
+            Self(Cow::Owned(format!(
+                "Basispoints function arguments for '{name}' do not match the declared schema ({path})."
+            )))
+        } else {
+            Self(Cow::Owned(format!(
+                "Basispoints function arguments for '{name}' do not match the declared schema."
+            )))
+        }
     }
 
     /// 返回仅含固定文本或经过校验的类型名的诊断提示
@@ -75,5 +81,20 @@ fn safe_identifier(value: &str) -> &str {
         value
     } else {
         "<invalid>"
+    }
+}
+
+fn safe_schema_path(value: &str) -> Option<&str> {
+    // 仅允许来自客户端 Schema 的有界 JSON Pointer 路径，绝不包含参数值
+    if !value.is_empty()
+        && value.starts_with('/')
+        && value.len() <= MAX_DIAGNOSTIC_IDENTIFIER_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/'))
+    {
+        Some(value)
+    } else {
+        None
     }
 }
