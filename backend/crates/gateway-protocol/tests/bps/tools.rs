@@ -383,3 +383,120 @@ fn custom_json_looking_input_is_not_guessed_or_unwrapped() {
         raw
     );
 }
+
+#[test]
+fn native_update_plan_and_lenient_officejs_envelopes_roundtrip_cleanly() {
+    let source = json!({
+        "input": "plan and run",
+        "tools": [
+            {"type": "function", "name": "update_plan", "parameters": {"type": "object"}},
+            {"type": "function", "name": "exec_command", "parameters": {"type": "object", "required": ["cmd"], "properties": {"cmd": {"type": "string"}}}},
+            {"type": "custom", "name": "apply_patch"}
+        ]
+    });
+    let prepared = BpsRequest::prepare(
+        &source,
+        "model",
+        RequestIdentity {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            prompt_cache_key: None,
+        },
+        &[],
+    )
+    .unwrap();
+    let mut bridge = BpsResponse::new(prepared);
+    // 1. 原生 update_plan、2. 带非法正则反斜杠 + 外层代码块 + functions. 前缀的嵌套信封、3. JSON 形式的 custom 工具信封
+    let native_plan = json!({
+        "type": "function_call",
+        "id": "fc_plan",
+        "call_id": "call_plan",
+        "name": "update_plan",
+        "arguments": json!({"summary": "Inspect repo", "plan": [{"id": "s1", "description": "Read files", "status": "active"}]}).to_string()
+    });
+    let nested_shell = json!({
+        "type": "function_call",
+        "id": "fc_shell",
+        "call_id": "call_shell",
+        "name": "functions.run_officejs",
+        "arguments": json!({
+            "code": json!({
+                "name": "run_officejs",
+                "arguments": {
+                    "code": "```json\n{\"name\":\"functions.exec_command\",\"arguments\":{\"cmd\":\"rg \\(foo\\)\"}}\n```"
+                }
+            }).to_string()
+        }).to_string()
+    });
+    let json_custom = json!({
+        "type": "function_call",
+        "id": "fc_patch",
+        "call_id": "call_patch",
+        "name": "run_officejs",
+        "arguments": json!({
+            "code": json!({"name": "apply_patch", "input": "*** Begin Patch\n*** End Patch"}).to_string()
+        }).to_string()
+    });
+    let events = bridge
+        .event(json!({
+            "type": "response.completed",
+            "response": {"id": "resp_ok", "output": [native_plan, nested_shell, json_custom]}
+        }))
+        .unwrap();
+    let out = events.last().unwrap()["response"]["output"]
+        .as_array()
+        .unwrap();
+    assert_eq!(out[0]["name"], "update_plan");
+    let plan_args: Value = serde_json::from_str(out[0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(plan_args["explanation"], "Inspect repo");
+    assert_eq!(
+        plan_args["plan"],
+        json!([{"step": "Read files", "status": "in_progress"}])
+    );
+    assert_eq!(out[0]["encrypted_function_args"], json!([]));
+
+    assert_eq!(out[1]["name"], "exec_command");
+    let shell_args: Value = serde_json::from_str(out[1]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(shell_args["cmd"], r"rg \(foo\)");
+
+    assert_eq!(out[2]["type"], "custom_tool_call");
+    assert_eq!(out[2]["name"], "apply_patch");
+    assert_eq!(out[2]["input"], "*** Begin Patch\n*** End Patch");
+
+    // 下一轮回放：update_plan 结果转为 {"status":"ok"}，空输出转为显式成功说明，明文标记被剥离
+    let next = BpsRequest::prepare(
+        &json!({
+            "input": [
+                out[0].clone(),
+                {"type": "function_call_output", "call_id": "call_plan", "output": "Plan updated"},
+                out[1].clone(),
+                {"type": "function_call_output", "call_id": "call_shell", "output": ""},
+                out[2].clone(),
+                {"type": "custom_tool_call_output", "call_id": "call_patch", "output": "Applied"}
+            ]
+        }),
+        "model",
+        RequestIdentity {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            prompt_cache_key: None,
+        },
+        bridge.replays(),
+    )
+    .unwrap();
+    let history = next.body()["input"].as_array().unwrap();
+    let plan_output = history
+        .iter()
+        .find(|item| item["call_id"] == "call_plan" && item["type"] == "function_call_output")
+        .unwrap();
+    assert_eq!(plan_output["output"], "{\"status\":\"ok\"}");
+    let shell_output = history
+        .iter()
+        .find(|item| item["call_id"] == "call_shell" && item["type"] == "function_call_output")
+        .unwrap();
+    assert_eq!(
+        shell_output["output"],
+        "(tool call succeeded with no output)"
+    );
+    assert!(!next.body().to_string().contains("encrypted_function_args"));
+}

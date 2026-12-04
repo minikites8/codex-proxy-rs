@@ -170,6 +170,7 @@ async fn rate_limit_sets_bounded_cooldown_without_invalidating_credential() {
         CredentialState::Ready
     );
 }
+
 #[tokio::test]
 async fn forbidden_response_cools_enabled_accounts_for_six_hours_without_expiring_credentials() {
     for transport in [
@@ -226,4 +227,27 @@ async fn forbidden_stream_error_cools_account_with_original_status() {
             .credential_state(),
         CredentialState::Ready
     );
+}
+
+#[tokio::test]
+async fn slow_down_stream_error_parses_millisecond_try_again_into_short_cooldown() {
+    let before = SystemTime::now();
+    let event = json!({
+        "type": "error",
+        "status": 429,
+        "error": {
+            "code": "slow_down",
+            "message": "Rate limit reached for model. Please try again in 450ms."
+        }
+    });
+    let (_, _, cooldowns, id) = fixture_with_transport(
+        429,
+        true,
+        provider_bps::BpsUpstreamTransport::Sse,
+        Some(event),
+    )
+    .await;
+    let cooldown = cooldowns.read(&id).await.unwrap().unwrap();
+    assert!(cooldown.until() >= before + Duration::from_secs(1));
+    assert!(cooldown.until() <= SystemTime::now() + Duration::from_secs(5));
 }

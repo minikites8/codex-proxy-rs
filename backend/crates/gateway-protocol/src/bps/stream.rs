@@ -2,13 +2,16 @@
 
 use super::{BpsProtocolError, BpsRequest, ToolReplay};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 一次 BPS 响应的工具转换状态，不持有输入历史或网络资源
 pub struct BpsResponse {
     tools: super::tools::ToolCatalog,
     parallel_tools: bool,
     tool_indices: BTreeSet<u64>,
+    started_response: Option<Value>,
+    items_added: usize,
+    finished_items: BTreeMap<u64, Value>,
     replays: Vec<ToolReplay>,
     terminal: bool,
 }
@@ -29,6 +32,9 @@ impl BpsResponse {
             tools: request.tools,
             parallel_tools: request.parallel_tools,
             tool_indices: BTreeSet::new(),
+            started_response: None,
+            items_added: 0,
+            finished_items: BTreeMap::new(),
             replays: Vec::new(),
             terminal: false,
         }
@@ -99,6 +105,14 @@ impl BpsResponse {
             events.push(event);
             return Ok(events);
         }
+        if matches!(
+            kind,
+            "response.created" | "response.in_progress" | "response.queued"
+        ) && self.started_response.is_none()
+            && let Some(response) = event.get("response").filter(|value| value.is_object())
+        {
+            self.started_response = Some(response.clone());
+        }
         let index = event.get("output_index").and_then(Value::as_u64);
         if matches!(
             kind,
@@ -119,12 +133,25 @@ impl BpsResponse {
                 .and_then(Value::as_str)
             {
                 Some("function_call" | "custom_tool_call") => {
+                    if kind == "response.output_item.added" {
+                        self.items_added += 1;
+                    } else if let Some(item) = event.get("item").filter(|item| item.is_object()) {
+                        let position = index.unwrap_or(self.finished_items.len() as u64);
+                        self.finished_items.insert(position, item.clone());
+                    }
                     if let Some(index) = index {
                         self.tool_indices.insert(index);
                     }
                     return Ok(Vec::new());
                 }
-                Some("message" | "reasoning" | "compaction") => {}
+                Some("message" | "reasoning" | "compaction") => {
+                    if kind == "response.output_item.added" {
+                        self.items_added += 1;
+                    } else if let Some(item) = event.get("item").filter(|item| item.is_object()) {
+                        let position = index.unwrap_or(self.finished_items.len() as u64);
+                        self.finished_items.insert(position, item.clone());
+                    }
+                }
                 other => {
                     return Err(BpsProtocolError::unsupported_native_stream_item(
                         other.unwrap_or_default(),
@@ -156,6 +183,40 @@ impl BpsResponse {
                 "Basispoints stream ended before its terminal event.",
             ))
         }
+    }
+
+    /// 当上游在所有已开始输出项均完成且末项为完整回答或工具调用后断流时，合成终态事件
+    ///
+    /// # Errors
+    /// 已完成的工具项未通过目录或 Schema 校验时返回协议错误
+    pub fn recover_truncated_completion(&mut self) -> Result<Option<Vec<Value>>, BpsProtocolError> {
+        if self.terminal || self.items_added == 0 || self.finished_items.len() != self.items_added {
+            return Ok(None);
+        }
+        let Some(mut response) = self.started_response.clone() else {
+            return Ok(None);
+        };
+        if response
+            .get("id")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Ok(None);
+        }
+        let output: Vec<Value> = self.finished_items.values().cloned().collect();
+        let Some(last) = output.last() else {
+            return Ok(None);
+        };
+        // 仅推理项或 commentary 过渡消息断流说明后续回答／工具尚未发出，不能伪造完成
+        match last.get("type").and_then(Value::as_str) {
+            Some("message") if last.get("phase").and_then(Value::as_str) != Some("commentary") => {}
+            Some("function_call" | "custom_tool_call") => {}
+            _ => return Ok(None),
+        }
+        response["status"] = json!("completed");
+        response["output"] = Value::Array(output);
+        self.event(json!({"type": "response.completed", "response": response}))
+            .map(Some)
     }
 
     /// 是否已观察到明确终态

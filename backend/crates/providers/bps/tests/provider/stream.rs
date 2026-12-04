@@ -543,3 +543,127 @@ async fn completed_event_with_failed_status_does_not_report_success() {
             .any(|fact| matches!(fact, gateway_core::event::GatewayEvent::Completed(_)))
     }));
 }
+
+#[tokio::test]
+async fn cut_off_after_finished_output_item_recovers_completed_and_turn_id_stays_stable() {
+    let events = [
+        json!({"type": "response.created", "response": {"id": "resp_cut_ok", "model": "model", "status": "in_progress", "output": []}}),
+        json!({"type": "response.output_item.added", "output_index": 0, "item": {"id": "msg_1", "type": "message", "role": "assistant", "phase": "final_answer", "content": []}}),
+        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "Recovered answer"}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": {"id": "msg_1", "type": "message", "role": "assistant", "phase": "final_answer", "status": "completed", "content": [{"type": "output_text", "text": "Recovered answer"}]}}),
+    ];
+    let body = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>();
+    let server = server(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")).await;
+
+    let accounts = Arc::new(crate::support::MemoryProviderAccountStore::default());
+    let kind = ProviderKind::new("bps").unwrap();
+    let account = ProviderAccount::new(
+        ProviderAccountId::new("acct_bps_cutoff").unwrap(),
+        kind,
+        "test".into(),
+        Some("user-test".into()),
+        "oauth".into(),
+        CredentialRevision::new(1).unwrap(),
+        None,
+    )
+    .with_profile(None, Some("workspace-test".into()), None)
+    .with_account_facts(
+        true,
+        gateway_core::account::CredentialState::Ready,
+        gateway_core::account::QuotaState::unknown(),
+        None,
+        None,
+    );
+    accounts
+        .create_account(NewProviderAccount {
+            account: account.clone(),
+            model_access: None,
+            credential: PlaintextCredential::new(
+                json!({
+                    "client_id": "app_fnr0pYvVwwFDocDumLG3H2Bp",
+                    "access_token": crate::credential::token("app_fnr0pYvVwwFDocDumLG3H2Bp")
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        })
+        .await
+        .unwrap();
+    let ports = crate::support::ports_with(accounts);
+    let mut first = stream_with_source(
+        &server,
+        "openai",
+        ports.clone(),
+        account.clone(),
+        json!({
+            "model": "model",
+            "client_metadata": {"session_id": "sess_stable"},
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}],
+            "input": [{"role": "user", "content": "run ls", "internal_chat_message_metadata_passthrough": {"turn_id": "t1"}}]
+        }),
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_turn_1").unwrap(),
+            ClientApiKeyId::new("key_bps_stream").unwrap(),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let mut saw_completed = false;
+    while let Some(event) = first.next().await {
+        let event = event.unwrap();
+        saw_completed |= event
+            .canonical_facts()
+            .iter()
+            .any(|fact| matches!(fact, gateway_core::event::GatewayEvent::Completed(_)));
+    }
+    assert!(saw_completed);
+
+    let mut second = stream_with_source(
+        &server,
+        "openai",
+        ports,
+        account,
+        json!({
+            "model": "model",
+            "client_metadata": {"session_id": "sess_stable"},
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}],
+            "input": [
+                {"role": "user", "content": "run ls", "internal_chat_message_metadata_passthrough": {"turn_id": "t2"}},
+                {"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": ""}
+            ]
+        }),
+        RequestAttemptContext::new(
+            ModelRequestId::new("req_turn_2").unwrap(),
+            ClientApiKeyId::new("key_bps_stream").unwrap(),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    while let Some(event) = second.next().await {
+        event.unwrap();
+    }
+    let posted: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.method.as_str() == "POST")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(posted.len(), 2);
+    assert_eq!(
+        posted[0]["metadata"]["turn_id"],
+        posted[1]["metadata"]["turn_id"]
+    );
+    assert_eq!(posted[0]["metadata"]["agent_iteration"], "1");
+    assert_eq!(posted[1]["metadata"]["agent_iteration"], "2");
+    assert!(posted[0]["prompt_cache_key"].as_str().is_some());
+    assert_eq!(posted[0]["prompt_cache_key"], posted[1]["prompt_cache_key"]);
+}

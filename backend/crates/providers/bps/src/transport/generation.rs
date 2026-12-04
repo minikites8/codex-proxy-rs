@@ -32,7 +32,7 @@ use tokio_tungstenite::{
 use url::Url;
 use uuid::Uuid;
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct GenerationRequest<'a> {
@@ -337,7 +337,7 @@ pub(crate) async fn events(
                     &context,
                     UpstreamSendState::Sent,
                     IDLE_TIMEOUT,
-                    "BPS SSE 响应流空闲等待超时（120s 无数据）",
+                    "BPS SSE 响应流空闲等待超时（600s 无数据）",
                     async {
                         bytes.next().await.transpose().map_err(|error| {
                             let url_redacted = error.url().is_some();
@@ -428,7 +428,7 @@ pub(crate) async fn events(
         },
     )
     .await?;
-    let mut ping = tokio::time::interval(Duration::from_secs(30));
+    let mut ping = tokio::time::interval(Duration::from_secs(20));
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
     // unfold 的每次读取独占连接，错误返回前即释放 socket，不把资源留在已报错的生成器中
@@ -443,7 +443,7 @@ pub(crate) async fn events(
                     &context,
                     UpstreamSendState::Sent,
                     IDLE_TIMEOUT,
-                    "BPS WebSocket 响应流空闲等待超时（120s 无数据）",
+                    "BPS WebSocket 响应流空闲等待超时（600s 无数据）",
                     async {
                         loop {
                             tokio::select! {

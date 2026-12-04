@@ -95,19 +95,27 @@ impl BpsProvider {
         let first = input
             .as_array()
             .and_then(|items| items.first())
-            .unwrap_or(input);
-        let conversation = source.get("prompt_cache_key").unwrap_or(first);
+            .map_or_else(|| sanitize_identity_value(input), sanitize_identity_value);
+        let session_cache_key = source
+            .get("prompt_cache_key")
+            .or_else(|| source.pointer("/client_metadata/session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let conversation = session_cache_key
+            .map(Value::from)
+            .unwrap_or_else(|| first.clone());
         let scope = hash(&json!([
             account.id().as_str(),
             context.client_api_key_ref().as_str(),
             conversation
         ]));
+        // 同一用户轮次的多轮工具回放保持固定 turn_id，仅推进 agent_iteration
+        let turn_prefix = turn_identity_prefix(input);
         let identity = RequestIdentity {
             task_id: scope.clone(),
-            turn_id: hash(&json!([scope, input])),
-            prompt_cache_key: source
-                .get("prompt_cache_key")
-                .map(|_| format!("bps-{scope}")),
+            turn_id: hash(&json!([scope, turn_prefix])),
+            prompt_cache_key: session_cache_key.map(|_| format!("bps-{scope}")),
         };
         let replays = self.replays(&scope);
         let loaded = self
@@ -232,6 +240,11 @@ impl BpsProvider {
                     let state = if payload.is_some() { UpstreamSendState::NotSent } else { UpstreamSendState::Sent };
                     let body = read_error_body(response, state).await?;
                     let parsed = serde_json::from_slice::<Value>(&body).ok();
+                    let retry_after = retry_after.or_else(|| {
+                        (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                            .then(|| parsed.as_ref().and_then(extract_try_again_delay))
+                            .flatten()
+                    });
                     let usage = parsed.as_ref().and_then(response_usage);
                     let diagnostic = http_error_diagnostic(status.as_u16(), parsed.as_ref());
                     let raw = (!body.is_empty()).then(|| {
@@ -269,14 +282,36 @@ impl BpsProvider {
             let mut upstream = transport::events(response, payload, context.clone()).await?;
             let mut canonical = Canonical::new(model.as_str().into(), pricing);
             let mut terminal = false;
-            while let Some(value) = upstream.next().await {
-                let value = value?;
+            while let Some(next_item) = upstream.next().await {
+                let value = match next_item {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if !terminal
+                            && is_recoverable_stream_cutoff(&error)
+                            && let Ok(Some(recovered)) = bridge.recover_truncated_completion()
+                        {
+                            self.remember(&scope, bridge.replays());
+                            terminal = true;
+                            for event in recovered {
+                                let mut event = canonical.event(event)?;
+                                event.attach_observation(observation.snapshot());
+                                yield event;
+                            }
+                            break;
+                        }
+                        Err(error)?
+                    }
+                };
                 let timing_changed = observation.observe(&value);
                     let failed=matches!(value.get("type").and_then(Value::as_str),Some("error"|"response.failed"|"response.cancelled"))
                         || (value.get("type").and_then(Value::as_str)==Some("response.completed") && (matches!(value.pointer("/response/status").and_then(Value::as_str),Some("failed"|"cancelled")) || value.pointer("/response/error").is_some_and(|error|!error.is_null())));
                     let events=if failed {
                         let (kind,status)=stream_failure(&value);
-                        let retry_after=value.pointer("/response/error/headers/retry-after").or_else(||value.pointer("/error/headers/retry-after")).and_then(Value::as_str).and_then(gateway_protocol::http::parse_retry_after_seconds).map(Duration::from_secs);
+                        let retry_after=value.pointer("/response/error/headers/retry-after").or_else(||value.pointer("/error/headers/retry-after")).and_then(Value::as_str).and_then(gateway_protocol::http::parse_retry_after_seconds).map(Duration::from_secs).or_else(|| {
+                            (kind == ProviderErrorKind::RateLimited)
+                                .then(|| extract_try_again_delay(&value))
+                                .flatten()
+                        });
                         self.record_failure(&account,&context,kind,retry_after).await;
                         let (diagnostic,raw)=stream_failure_diagnostic(&value,status);
                         let value=bridge.event(value).map_err(|error| {
@@ -327,13 +362,39 @@ impl BpsProvider {
                     if terminal {break;}
             }
             if !terminal {
-                Err(BpsError::Protocol
-                    .execution(UpstreamSendState::Sent)
-                    .with_diagnostic(
-                        ProviderDiagnostic::new("BPS 响应流在收到终态事件前提前结束")
-                            .with_classification("bps_sse_read", "basispoints_stream_truncated"),
-                    )
-                    .with_retry_prohibited())?;
+                if let Some(recovered) = bridge.recover_truncated_completion().map_err(|error| {
+                    ProviderError::new(ProviderErrorKind::Protocol, UpstreamSendState::Sent)
+                        .with_diagnostic(
+                            ProviderDiagnostic::new(format!(
+                                "BPS 响应转换拒绝：{}",
+                                error.message()
+                            ))
+                            .with_classification(
+                                "bps_response_bridge",
+                                "basispoints_response_invalid",
+                            ),
+                        )
+                        .with_source(error)
+                        .with_retry_prohibited()
+                })? {
+                    self.remember(&scope, bridge.replays());
+                    for event in recovered {
+                        let mut event = canonical.event(event)?;
+                        event.attach_observation(observation.snapshot());
+                        yield event;
+                    }
+                } else {
+                    Err(BpsError::Protocol
+                        .execution(UpstreamSendState::Sent)
+                        .with_diagnostic(
+                            ProviderDiagnostic::new("BPS 响应流在收到终态事件前提前结束")
+                                .with_classification(
+                                    "bps_sse_read",
+                                    "basispoints_stream_truncated",
+                                ),
+                        )
+                        .with_retry_prohibited())?;
+                }
             }
             drop(context);
         };
@@ -704,7 +765,9 @@ fn stream_failure(event: &Value) -> (ProviderErrorKind, Option<u16>) {
         ProviderErrorKind::PermissionDenied
     } else {
         match identifier {
-            "rate_limit_exceeded" | "rate_limit_error" => ProviderErrorKind::RateLimited,
+            "rate_limit_exceeded" | "rate_limit_error" | "slow_down" => {
+                ProviderErrorKind::RateLimited
+            }
             "usage_limit_reached" | "insufficient_quota" => ProviderErrorKind::QuotaExhausted,
             "unauthorized" | "invalid_api_key" | "authentication_error" => {
                 ProviderErrorKind::Unauthorized
@@ -798,4 +861,84 @@ fn bounded_text(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+fn sanitize_identity_value(value: &Value) -> Value {
+    let Some(object) = value.as_object() else {
+        return value.clone();
+    };
+    let mut cleaned = object.clone();
+    cleaned.remove("internal_chat_message_metadata_passthrough");
+    if cleaned
+        .get("encrypted_function_args")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        cleaned.remove("encrypted_function_args");
+    }
+    Value::Object(cleaned)
+}
+
+fn turn_identity_prefix(input: &Value) -> Value {
+    let Some(items) = input.as_array() else {
+        return sanitize_identity_value(input);
+    };
+    let end = items
+        .iter()
+        .rposition(|item| item.get("role").and_then(Value::as_str) == Some("user"))
+        .map_or_else(|| items.len().min(1), |index| index + 1);
+    Value::Array(items[..end].iter().map(sanitize_identity_value).collect())
+}
+
+fn is_recoverable_stream_cutoff(error: &ProviderError) -> bool {
+    matches!(
+        error.diagnostic().and_then(ProviderDiagnostic::code),
+        Some(
+            "basispoints_ws_eof"
+                | "basispoints_ws_closed_early"
+                | "basispoints_ws_read_failed"
+                | "basispoints_sse_read_failed"
+        )
+    )
+}
+
+fn extract_try_again_delay(value: &Value) -> Option<Duration> {
+    let detail = value
+        .pointer("/response/error")
+        .or_else(|| value.get("error"))
+        .unwrap_or(value);
+    detail
+        .get("message")
+        .or_else(|| value.get("message"))
+        .and_then(Value::as_str)
+        .and_then(parse_try_again_duration)
+}
+
+fn parse_try_again_duration(message: &str) -> Option<Duration> {
+    let lower = message.to_ascii_lowercase();
+    let rest = lower.split("try again in").nth(1)?.trim_start();
+    let num_len = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_digit() || *byte == b'.')
+        .count();
+    if num_len == 0 {
+        return None;
+    }
+    let amount: f64 = rest[..num_len].parse().ok()?;
+    if !amount.is_finite() || amount <= 0.0 {
+        return None;
+    }
+    let unit = rest[num_len..].trim_start();
+    let seconds = if unit.starts_with("ms") || unit.starts_with("millisecond") {
+        amount / 1000.0
+    } else if unit.starts_with("second") || unit.starts_with("sec") || unit.starts_with('s') {
+        amount
+    } else {
+        return None;
+    };
+    if !(0.0..=3600.0).contains(&seconds) {
+        return None;
+    }
+    let millis = (seconds * 1000.0).ceil() as u64;
+    Some(Duration::from_millis(millis.max(1_000)))
 }

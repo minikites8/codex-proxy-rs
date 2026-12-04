@@ -100,6 +100,34 @@ fn hosted_tool_history_items_are_omitted_when_opted_in_without_leaking_payloads(
         assert!(!error.to_string().contains("PRIVATE"));
     }
 }
+
+#[test]
+fn strips_client_turn_metadata_and_omits_item_reference_when_ignoring_encrypted_history() {
+    let source = json!({
+        "input": [
+            {"type": "item_reference", "id": "rs_foreign"},
+            {
+                "role": "user",
+                "content": "keep cache prefix stable",
+                "internal_chat_message_metadata_passthrough": {"turn_id": "turn_changing_every_request"}
+            }
+        ]
+    });
+    assert!(prepare(source.clone(), BpsRequestPolicy::default()).is_err());
+    let prepared = prepare(
+        source,
+        BpsRequestPolicy {
+            ignore_encrypted_history: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wire = prepared.body().to_string();
+    assert!(!wire.contains("internal_chat_message_metadata_passthrough"));
+    assert!(!wire.contains("turn_changing_every_request"));
+    assert!(!wire.contains("item_reference"));
+    assert!(wire.contains("keep cache prefix stable"));
+}
 #[test]
 fn omitted_images_keep_text_and_tool_pairing_without_scanning_arguments() {
     let secret = "data:image/png;base64,PRIVATE_IMAGE";

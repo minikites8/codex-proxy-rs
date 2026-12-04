@@ -23,7 +23,11 @@ pub(crate) fn client(proxy: Option<&OutboundProxy>) -> Result<Client, BpsError> 
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(120));
+        .read_timeout(Duration::from_secs(600))
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(20))
+        .http2_keep_alive_while_idle(true);
     if let Some(proxy) = proxy {
         builder = builder
             .proxy(reqwest::Proxy::all(proxy.expose_url()).map_err(|_| BpsError::Configuration)?);

@@ -68,6 +68,31 @@ pub(super) fn normalize_input(
             Some("additional_tools" | "tool_search_output")
         )
     });
+    if policy.ignore_encrypted_history {
+        let before = input.len();
+        input.retain(|item| item.get("type").and_then(Value::as_str) != Some("item_reference"));
+        if input.len() < before {
+            encrypted = true;
+            if input.is_empty() {
+                return Err(BpsProtocolError::new(
+                    "Basispoints requires complete history instead of item_reference.",
+                ));
+            }
+        }
+    }
+    for item in input.iter_mut() {
+        if let Some(object) = item.as_object_mut() {
+            // 剥离每轮变化的客户端透传元数据与明文参数标记，保持 BPS 前缀缓存稳定
+            object.remove("internal_chat_message_metadata_passthrough");
+            if object
+                .get("encrypted_function_args")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                object.remove("encrypted_function_args");
+            }
+        }
+    }
     let mut hosted_history = BTreeSet::new();
     if policy.omit_unsupported_hosted_tools {
         input.retain(|item| {

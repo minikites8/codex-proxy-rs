@@ -98,3 +98,64 @@ fn unsuccessful_terminal_keeps_error_and_usage_but_withholds_native_tools() {
         assert!(stream.replays().is_empty());
     }
 }
+
+#[test]
+fn recovers_truncated_stream_only_when_all_items_finished_with_answer_or_tool() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    let request = BpsRequest::prepare(
+        &json!({"input": "ls", "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}]}),
+        "model",
+        identity(),
+        &[],
+    )
+    .unwrap();
+    let mut tool_stream = BpsResponse::new(request);
+    let native = json!({
+        "type": "function_call",
+        "id": "fc_cut",
+        "call_id": "call_cut",
+        "name": "run_officejs",
+        "status": "completed",
+        "arguments": json!({"code": json!({"name": "shell", "arguments": {"cmd": "ls"}}).to_string()}).to_string()
+    });
+    tool_stream
+        .event(json!({"type": "response.created", "response": {"id": "resp_cut", "status": "in_progress"}}))
+        .unwrap();
+    tool_stream
+        .event(json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": "fc_cut", "call_id": "call_cut", "name": "run_officejs"}}))
+        .unwrap();
+    tool_stream
+        .event(json!({"type": "response.output_item.done", "output_index": 0, "item": native}))
+        .unwrap();
+    let recovered = tool_stream
+        .recover_truncated_completion()
+        .unwrap()
+        .expect("completed tool item should recover");
+    assert_eq!(recovered.last().unwrap()["type"], "response.completed");
+    assert_eq!(
+        recovered.last().unwrap()["response"]["output"][0]["name"],
+        "shell"
+    );
+    assert_eq!(tool_stream.replays().len(), 1);
+    assert!(tool_stream.finish().is_ok());
+
+    // 仅完成 commentary 或仅完成 reasoning 时不能伪造终态
+    for unfinished_last in [
+        json!({"type": "message", "id": "msg_c", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Let me check"}]}),
+        json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+    ] {
+        let req = BpsRequest::prepare(&json!({"input": "hi"}), "model", identity(), &[]).unwrap();
+        let mut s = BpsResponse::new(req);
+        s.event(json!({"type": "response.created", "response": {"id": "resp_no", "status": "in_progress"}}))
+            .unwrap();
+        s.event(json!({"type": "response.output_item.added", "output_index": 0, "item": unfinished_last}))
+            .unwrap();
+        s.event(json!({"type": "response.output_item.done", "output_index": 0, "item": unfinished_last}))
+            .unwrap();
+        assert!(s.recover_truncated_completion().unwrap().is_none());
+    }
+}

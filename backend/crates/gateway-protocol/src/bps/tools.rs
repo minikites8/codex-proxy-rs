@@ -216,6 +216,7 @@ impl ToolCatalog {
     ) -> Result<(), BpsProtocolError> {
         let mut calls = BTreeMap::new();
         let mut client_kinds = BTreeMap::new();
+        let mut native_names = BTreeMap::new();
         let mut results = BTreeSet::new();
         let mut translated = Vec::with_capacity(input.len());
         for item in input.drain(..) {
@@ -228,6 +229,9 @@ impl ToolCatalog {
                         .map(|replay| replay.native.clone())
                         .map(Ok)
                         .unwrap_or_else(|| encode_call(&item))?;
+                    if let Some(name) = native.get("name").and_then(Value::as_str) {
+                        native_names.insert(id.clone(), name.to_owned());
+                    }
                     client_kinds.insert(id.clone(), item["type"].clone());
                     if calls.insert(id, native.clone()).is_some() {
                         return Err(BpsProtocolError::new("Duplicate historical tool call ID."));
@@ -244,6 +248,9 @@ impl ToolCatalog {
                     if !calls.contains_key(&id) {
                         let replay = replays.iter().find(|replay|call_id(&replay.native).ok()==Some(id.as_str()))
                             .ok_or(BpsProtocolError::new("Basispoints tool history is unavailable. Resend the complete tool call and result."))?;
+                        if let Some(name) = replay.native.get("name").and_then(Value::as_str) {
+                            native_names.insert(id.clone(), name.to_owned());
+                        }
                         translated.push(replay.native.clone());
                         client_kinds.insert(id.clone(), replay.client["type"].clone());
                         calls.insert(id.clone(), replay.native.clone());
@@ -261,6 +268,20 @@ impl ToolCatalog {
                     let mut item = item;
                     item["type"] = "function_call_output".into();
                     item["id"] = native_item_id(item.get("id")).into();
+                    if matches!(
+                        native_names.get(&id).map(String::as_str),
+                        Some("update_plan" | "functions.update_plan")
+                    ) {
+                        // 原生 update_plan 在 BPS 上期望结构化成功对象，而非 Codex 的纯文本提示
+                        item["output"] = json!("{\"status\":\"ok\"}");
+                    } else if matches!(item.get("output"), None | Some(Value::Null))
+                        || item
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| text.trim().is_empty())
+                    {
+                        item["output"] = json!("(tool call succeeded with no output)");
+                    }
                     translated.push(item);
                 }
                 _ => translated.push(item),
@@ -268,6 +289,20 @@ impl ToolCatalog {
         }
         *input = translated;
         Ok(())
+    }
+
+    fn find_tool(&self, name: &str) -> Option<&Tool> {
+        self.0
+            .get(name)
+            .or_else(|| {
+                name.strip_prefix("functions.")
+                    .and_then(|bare| self.0.get(bare))
+            })
+            .or_else(|| {
+                (!name.contains('.'))
+                    .then(|| format!("functions.{name}"))
+                    .and_then(|qualified| self.0.get(&qualified))
+            })
     }
 
     pub(super) fn translate_output(
@@ -300,52 +335,78 @@ impl ToolCatalog {
                 return Err(BpsProtocolError::new("Invalid Basispoints tool batch."));
             }
             let native_name = item.get("name").and_then(Value::as_str).unwrap_or_default();
-            if !matches!(native_name, "run_officejs" | "functions.run_officejs") {
-                return Err(BpsProtocolError::unsupported_native_tool(native_name));
-            }
-            let args = parse_object(item.get("arguments"))?;
-            let summary = args
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let (name, kind, payload) =
-                if let Some(name) = summary.strip_prefix("codex2api.custom/") {
+            let (tool, kind, payload) =
+                if matches!(native_name, "update_plan" | "functions.update_plan") {
+                    let tool = self
+                        .find_tool("update_plan")
+                        .filter(|tool| tool.kind == ToolKind::Function)
+                        .ok_or_else(|| BpsProtocolError::unsupported_native_tool(native_name))?;
+                    let args = parse_object_repaired(item.get("arguments"))?;
                     (
-                        name.to_owned(),
-                        ToolKind::Custom,
-                        args.get("code")
+                        tool,
+                        ToolKind::Function,
+                        normalize_native_update_plan(&args),
+                    )
+                } else if matches!(native_name, "run_officejs" | "functions.run_officejs") {
+                    let args = parse_object_repaired(item.get("arguments"))?;
+                    let summary = args
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if let Some(name) = summary.strip_prefix("codex2api.custom/") {
+                        let payload = args
+                            .get("code")
                             .filter(|value| value.is_string())
                             .cloned()
                             .ok_or(BpsProtocolError::new(
                                 "Invalid Basispoints custom tool envelope.",
-                            ))?,
-                    )
+                            ))?;
+                        let tool = self
+                            .find_tool(name)
+                            .filter(|tool| tool.kind == ToolKind::Custom)
+                            .ok_or_else(|| BpsProtocolError::undeclared_client_tool(name))?;
+                        (tool, ToolKind::Custom, payload)
+                    } else {
+                        let envelope = decode_transport_code(args.get("code"))?;
+                        let name = envelope
+                            .get("name")
+                            .or_else(|| envelope.get("tool"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .ok_or(BpsProtocolError::new("Invalid Basispoints tool target."))?;
+                        let tool = self
+                            .find_tool(name)
+                            .ok_or_else(|| BpsProtocolError::undeclared_client_tool(name))?;
+                        match tool.kind {
+                            ToolKind::Custom => {
+                                let input = envelope
+                                    .get("input")
+                                    .filter(|value| value.is_string())
+                                    .cloned()
+                                    .ok_or(BpsProtocolError::new(
+                                        "Invalid Basispoints custom tool envelope.",
+                                    ))?;
+                                (tool, ToolKind::Custom, input)
+                            }
+                            ToolKind::Function => {
+                                let arguments = parse_object_repaired(
+                                    envelope.get("arguments").or_else(|| envelope.get("args")),
+                                )
+                                .map_err(|_| {
+                                    BpsProtocolError::new("Invalid Basispoints function arguments.")
+                                })?;
+                                (tool, ToolKind::Function, arguments)
+                            }
+                        }
+                    }
                 } else {
-                    let envelope = parse_object(args.get("code"))?;
-                    let name = envelope
-                        .get("name")
-                        .or_else(|| envelope.get("tool"))
-                        .and_then(Value::as_str)
-                        .ok_or(BpsProtocolError::new("Invalid Basispoints tool target."))?;
-                    let arguments = envelope
-                        .get("arguments")
-                        .or_else(|| envelope.get("args"))
-                        .filter(|value| value.is_object())
-                        .cloned()
-                        .ok_or(BpsProtocolError::new(
-                            "Invalid Basispoints function arguments.",
-                        ))?;
-                    (name.to_owned(), ToolKind::Function, arguments)
+                    return Err(BpsProtocolError::unsupported_native_tool(native_name));
                 };
-            let tool = self
-                .0
-                .get(&name)
-                .filter(|tool| tool.kind == kind)
-                .ok_or_else(|| BpsProtocolError::undeclared_client_tool(&name))?;
             if let Some(validator) = &tool.validator
                 && !validator.is_valid(&payload)
             {
-                return Err(BpsProtocolError::schema_mismatch(&name));
+                return Err(BpsProtocolError::schema_mismatch(&tool.name));
             }
             let native = item.clone();
             let mut client = json!({"type":if kind==ToolKind::Custom {"custom_tool_call"} else {"function_call"},
@@ -354,7 +415,11 @@ impl ToolCatalog {
                 client["namespace"] = namespace.clone().into();
             }
             match kind {
-                ToolKind::Function => client["arguments"] = payload.to_string().into(),
+                ToolKind::Function => {
+                    client["arguments"] = payload.to_string().into();
+                    // 标记参数为明文，防止 Codex 多代理协作把转换后的参数误识别为加密内容
+                    client["encrypted_function_args"] = json!([]);
+                }
                 ToolKind::Custom => client["input"] = payload,
             }
             *item = client.clone();
@@ -454,6 +519,170 @@ fn parse_object(value: Option<&Value>) -> Result<Value, BpsProtocolError> {
     value
         .filter(Value::is_object)
         .ok_or(BpsProtocolError::new("Invalid Basispoints tool envelope."))
+}
+
+fn parse_object_repaired(value: Option<&Value>) -> Result<Value, BpsProtocolError> {
+    let value = match value {
+        Some(Value::Object(_)) => value.cloned(),
+        Some(Value::String(raw)) => parse_json_object_from_text(raw),
+        _ => None,
+    };
+    value
+        .filter(Value::is_object)
+        .ok_or(BpsProtocolError::new("Invalid Basispoints tool envelope."))
+}
+
+fn decode_transport_code(value: Option<&Value>) -> Result<Value, BpsProtocolError> {
+    let mut envelope = parse_object_repaired(value)?;
+    // 模型偶发在 code 内再包 1~2 层 run_officejs，安全解包但拒绝更深递归
+    for _ in 0..2 {
+        let is_wrapper = envelope
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| matches!(name, "run_officejs" | "functions.run_officejs"));
+        if !is_wrapper {
+            break;
+        }
+        let nested = parse_object_repaired(envelope.get("arguments"))?;
+        envelope = parse_object_repaired(nested.get("code"))?;
+    }
+    if envelope
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| matches!(name, "run_officejs" | "functions.run_officejs"))
+    {
+        return Err(BpsProtocolError::new("Invalid Basispoints tool envelope."));
+    }
+    Ok(envelope)
+}
+
+fn parse_json_object_from_text(raw: &str) -> Option<Value> {
+    if let Ok(value) = serde_json::from_str::<Value>(raw)
+        && value.is_object()
+    {
+        return Some(value);
+    }
+    let repaired = repair_invalid_json_backslashes(raw);
+    if repaired != raw
+        && let Ok(value) = serde_json::from_str::<Value>(&repaired)
+        && value.is_object()
+    {
+        return Some(value);
+    }
+    for candidate in [raw, repaired.as_str()] {
+        for (index, byte) in candidate.bytes().enumerate() {
+            if byte != b'{' {
+                continue;
+            }
+            let mut stream =
+                serde_json::Deserializer::from_str(&candidate[index..]).into_iter::<Value>();
+            if let Some(Ok(value)) = stream.next()
+                && value.is_object()
+            {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+// 仅在 JSON 字符串字面量内将非法转义的反斜杠加倍（如 shell 正则中的 \( 或 \s）
+fn repair_invalid_json_backslashes(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("valid UTF-8 char boundary");
+        let len = ch.len_utf8();
+        if !in_string {
+            out.push(ch);
+            if ch == '"' {
+                in_string = true;
+            }
+            index += len;
+            continue;
+        }
+        if ch == '"' {
+            out.push(ch);
+            in_string = false;
+            index += len;
+            continue;
+        }
+        if ch != '\\' {
+            out.push(ch);
+            index += len;
+            continue;
+        }
+        let next = bytes.get(index + 1).copied();
+        let valid = match next {
+            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => true,
+            Some(b'u') => bytes
+                .get(index + 2..index + 6)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)),
+            _ => false,
+        };
+        if valid {
+            out.push('\\');
+            if let Some(escaped) = text.get(index + 1..).and_then(|rest| rest.chars().next()) {
+                out.push(escaped);
+                index += 1 + escaped.len_utf8();
+            } else {
+                index += 1;
+            }
+        } else {
+            out.push_str("\\\\");
+            index += 1;
+        }
+    }
+    out
+}
+
+fn normalize_native_update_plan(arguments: &Value) -> Value {
+    let mut normalized_plan = Vec::new();
+    if let Some(items) = arguments.get("plan").and_then(Value::as_array) {
+        for item in items {
+            let Some(step) = item
+                .get("step")
+                .or_else(|| item.get("description"))
+                .or_else(|| item.get("title"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let Some(status) = item
+                .get("status")
+                .and_then(Value::as_str)
+                .map(normalize_plan_status)
+            else {
+                continue;
+            };
+            normalized_plan.push(json!({"step": step, "status": status}));
+        }
+    }
+    let mut result = json!({"plan": normalized_plan});
+    if let Some(explanation) = arguments
+        .get("explanation")
+        .or_else(|| arguments.get("summary"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+    {
+        result["explanation"] = explanation.into();
+    }
+    result
+}
+
+fn normalize_plan_status(raw: &str) -> String {
+    let key = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
+    match key.as_str() {
+        "pending" | "not_started" | "todo" | "planned" | "queued" | "blocked" => "pending".into(),
+        "in_progress" | "active" | "started" | "doing" | "current" => "in_progress".into(),
+        "completed" | "complete" | "done" | "finished" => "completed".into(),
+        _ => raw.to_owned(),
+    }
 }
 
 fn encode_call(item: &Value) -> Result<Value, BpsProtocolError> {
