@@ -17,6 +17,7 @@ pub struct BpsRequest {
     pub(super) body: Value,
     pub(super) tools: ToolCatalog,
     pub(super) parallel_tools: bool,
+    pub(super) compaction_request: bool,
 }
 
 impl std::fmt::Debug for BpsRequest {
@@ -136,8 +137,9 @@ impl BpsRequest {
                 "function_call_output" => {
                     validate_content(item.get("output"), policy.images, true)?
                 }
-                // web_search_call 为 BPS 服务端原生联网搜索项，默认透传历史；开启 omit_unsupported_hosted_tools 时已由前置策略省略
-                "function_call" | "reasoning" | "compaction" | "web_search_call" => {}
+                // web_search_call 和 compaction_trigger 为 BPS 服务端原生能力，默认透传；开启 omit_unsupported_hosted_tools 时历史 web_search_call 已由前置策略省略
+                "function_call" | "reasoning" | "compaction" | "web_search_call"
+                | "compaction_trigger" => {}
                 "configuration_update" => {
                     return Err(BpsProtocolError::new(
                         "Basispoints does not support configuration_update history. Start a new conversation with the desired reasoning effort.",
@@ -148,16 +150,16 @@ impl BpsRequest {
                         "Basispoints requires complete history instead of item_reference.",
                     ));
                 }
-                "compaction_trigger" => {
-                    return Err(BpsProtocolError::new(
-                        "Basispoints does not support compaction_trigger requests through this endpoint.",
-                    ));
-                }
                 kind => {
                     return Err(BpsProtocolError::unsupported_history_type(kind));
                 }
             }
         }
+        let compaction_request = input
+            .last()
+            .and_then(|item| item.get("type"))
+            .and_then(Value::as_str)
+            == Some("compaction_trigger");
         let mut prologue = Vec::new();
         if let Some(instructions) = source.get("instructions").and_then(Value::as_str) {
             prologue.push(message("developer", instructions));
@@ -205,6 +207,7 @@ impl BpsRequest {
             body,
             tools,
             parallel_tools,
+            compaction_request,
         })
     }
 

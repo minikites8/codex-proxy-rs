@@ -319,6 +319,39 @@ fn native_web_search_call_passes_through_and_reset_clears_stream_state() {
 }
 
 #[test]
+fn truncated_compaction_recovers_only_for_explicit_compaction_trigger() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    let compact_item = json!({"type":"compaction","id":"cmp_1","encrypted_content":"enc"});
+    for (input, expect_recover) in [
+        (
+            json!([{"role":"user","content":"compact now"},{"type":"compaction_trigger"}]),
+            true,
+        ),
+        (json!([{"role":"user","content":"normal turn"}]), false),
+    ] {
+        let req = BpsRequest::prepare(&json!({"input": input}), "model", identity(), &[]).unwrap();
+        let mut bridge = BpsResponse::new(req);
+        bridge
+            .event(json!({"type":"response.created","response":{"id":"resp_cmp","status":"in_progress","output":[]}}))
+            .unwrap();
+        bridge
+            .event(
+                json!({"type":"response.output_item.added","output_index":0,"item":compact_item}),
+            )
+            .unwrap();
+        bridge
+            .event(json!({"type":"response.output_item.done","output_index":0,"item":compact_item}))
+            .unwrap();
+        let recovered = bridge.recover_truncated_completion().unwrap();
+        assert_eq!(recovered.is_some(), expect_recover);
+    }
+}
+
+#[test]
 fn changed_history_arguments_do_not_reuse_cached_native_call() {
     let mut bridge = BpsResponse::new(request());
     let native = json!({"type":"function_call","id":"fc_old","call_id":"call_history","name":"run_officejs","arguments":json!({"code":json!({"name":"shell","arguments":{"cmd":"old"}}).to_string(),"summary":"native exact metadata"}).to_string()});

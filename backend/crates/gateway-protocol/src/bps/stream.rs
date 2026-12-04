@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct BpsResponse {
     tools: super::tools::ToolCatalog,
     parallel_tools: bool,
+    compaction_request: bool,
     tool_indices: BTreeSet<u64>,
     started_response: Option<Value>,
     items_added: usize,
@@ -31,6 +32,7 @@ impl BpsResponse {
         Self {
             tools: request.tools,
             parallel_tools: request.parallel_tools,
+            compaction_request: request.compaction_request,
             tool_indices: BTreeSet::new(),
             started_response: None,
             items_added: 0,
@@ -207,10 +209,11 @@ impl BpsResponse {
         let Some(last) = output.last() else {
             return Ok(None);
         };
-        // 仅推理项或 commentary 过渡消息断流说明后续回答／工具尚未发出，不能伪造完成
+        // 仅推理项或 commentary 过渡消息断流说明后续回答／工具尚未发出，不能伪造完成；compaction 仅在显式压缩请求中可作为终态
         match last.get("type").and_then(Value::as_str) {
             Some("message") if last.get("phase").and_then(Value::as_str) != Some("commentary") => {}
             Some("function_call" | "custom_tool_call") => {}
+            Some("compaction") if self.compaction_request => {}
             _ => return Ok(None),
         }
         response["status"] = json!("completed");

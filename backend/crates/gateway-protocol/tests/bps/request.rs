@@ -95,11 +95,7 @@ fn rejects_capabilities_that_cannot_be_preserved() {
 
 #[test]
 fn unsupported_history_controls_report_the_specific_capability_without_dropping_it() {
-    for kind in [
-        "configuration_update",
-        "item_reference",
-        "compaction_trigger",
-    ] {
+    for kind in ["configuration_update", "item_reference"] {
         let result = BpsRequest::prepare(
             &json!({"input":[{"role":"user","content":"PRIVATE_TASK"},{"type":kind,"reasoning":{"effort":"high"}}]}),
             "model",
@@ -114,6 +110,35 @@ fn unsupported_history_controls_report_the_specific_capability_without_dropping_
         assert!(error.message().contains(kind));
         assert!(!error.message().contains("PRIVATE_TASK"));
     }
+}
+
+#[test]
+fn compaction_trigger_stays_final_and_preserves_context_management() {
+    let management = json!([{"type": "compaction", "compact_threshold": 475_000}]);
+    let request = BpsRequest::prepare(
+        &json!({
+            "instructions": "System guidance",
+            "context_management": management,
+            "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}],
+            "input": [
+                {"role": "user", "content": "summarize our session"},
+                {"type": "compaction_trigger"}
+            ]
+        }),
+        "model",
+        RequestIdentity {
+            task_id: "t".into(),
+            turn_id: "r".into(),
+            prompt_cache_key: None,
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        request.body()["input"].as_array().unwrap().last(),
+        Some(&json!({"type": "compaction_trigger"}))
+    );
+    assert_eq!(request.body()["context_management"], management);
 }
 
 #[test]
