@@ -460,4 +460,25 @@ fn bare_reasoning_and_stripped_reasoning_never_reach_upstream_and_plaintext_agen
     assert!(wire.contains("web_search_2026_01_01"));
     assert!(wire.contains("computer_20251124"));
     assert!(wire.contains("Hosted tools unavailable"));
+
+    // 5. 被策略省略的 hosted 工具调用（如 tool_search_call）若带有同 call_id 的 function_call_output，应一并剥离
+    let paired_hosted = prepare(
+        json!({
+            "input": [
+                {"role": "user", "content": "find tools"},
+                {"type": "tool_search_call", "id": "ts_1", "call_id": "call_ts_1", "arguments": {"query": "PRIVATE_TS"}},
+                {"type": "function_call_output", "call_id": "call_ts_1", "output": "PRIVATE_TS_OUTPUT"},
+                {"role": "user", "content": "continue"}
+            ]
+        }),
+        BpsRequestPolicy {
+            omit_unsupported_hosted_tools: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let paired_wire = paired_hosted.body().to_string();
+    assert!(!paired_wire.contains("PRIVATE_TS"));
+    assert!(!paired_wire.contains("PRIVATE_TS_OUTPUT"));
+    assert!(paired_wire.contains("continue"));
 }

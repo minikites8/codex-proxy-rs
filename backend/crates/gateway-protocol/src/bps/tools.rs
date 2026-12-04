@@ -1,6 +1,6 @@
 //! 客户端工具目录与 run_officejs 信封的双向转换
 
-use super::BpsProtocolError;
+use super::{BpsProtocolError, request::message};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -217,11 +217,19 @@ impl ToolCatalog {
         replays: &[ToolReplay],
     ) -> Result<(), BpsProtocolError> {
         let mut calls = BTreeMap::new();
+        let mut item_id_to_call_id = BTreeMap::new();
         let mut client_kinds = BTreeMap::new();
         let mut native_names = BTreeMap::new();
         let mut results = BTreeSet::new();
         let mut synthetic_seq: usize = 0;
         let mut unpaired_synthetic = VecDeque::new();
+        // 仅含孤立工具结果且没有任何其他对话上下文的请求仍必须拒绝（避免无状态续接静默丢调用）
+        let has_other_context = input.iter().any(|item| {
+            !matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("function_call_output" | "custom_tool_call_output")
+            )
+        });
         let mut translated = Vec::with_capacity(input.len());
         for item in input.drain(..) {
             match item.get("type").and_then(Value::as_str) {
@@ -236,6 +244,14 @@ impl ToolCatalog {
                             generated
                         }
                     };
+                    if let Some(item_id) = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|item_id| !item_id.is_empty() && *item_id != id)
+                    {
+                        item_id_to_call_id.insert(item_id.to_owned(), id.clone());
+                    }
                     let native = replays
                         .iter()
                         .find(|replay| same_call(&replay.client, &item))
@@ -252,9 +268,16 @@ impl ToolCatalog {
                     translated.push(native);
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
-                    let id = match call_id(&item) {
+                    let raw_id = match call_id(&item) {
                         Ok(id) => id.to_owned(),
                         Err(error) => unpaired_synthetic.pop_front().ok_or(error)?,
+                    };
+                    let id = if calls.contains_key(&raw_id) {
+                        raw_id
+                    } else if let Some(mapped) = item_id_to_call_id.get(&raw_id) {
+                        mapped.clone()
+                    } else {
+                        raw_id
                     };
                     if !results.insert(id.clone()) {
                         return Err(BpsProtocolError::new(
@@ -262,14 +285,25 @@ impl ToolCatalog {
                         ));
                     }
                     if !calls.contains_key(&id) {
-                        let replay = replays.iter().find(|replay|call_id(&replay.native).ok()==Some(id.as_str()))
-                            .ok_or(BpsProtocolError::new("Basispoints tool history is unavailable. Resend the complete tool call and result."))?;
-                        if let Some(name) = replay.native.get("name").and_then(Value::as_str) {
-                            native_names.insert(id.clone(), name.to_owned());
+                        if let Some(replay) = replays
+                            .iter()
+                            .find(|replay| call_id(&replay.native).ok() == Some(id.as_str()))
+                        {
+                            if let Some(name) = replay.native.get("name").and_then(Value::as_str) {
+                                native_names.insert(id.clone(), name.to_owned());
+                            }
+                            translated.push(replay.native.clone());
+                            client_kinds.insert(id.clone(), replay.client["type"].clone());
+                            calls.insert(id.clone(), replay.native.clone());
+                        } else if has_other_context {
+                            // 窗口截断、压缩或跨模型切换后残留的孤立工具结果降级为只读历史消息，不伪造调用也不阻断对话
+                            translated.push(lower_orphaned_tool_output(&item)?);
+                            continue;
+                        } else {
+                            return Err(BpsProtocolError::new(
+                                "Basispoints tool history is unavailable. Resend the complete tool call and result.",
+                            ));
                         }
-                        translated.push(replay.native.clone());
-                        client_kinds.insert(id.clone(), replay.client["type"].clone());
-                        calls.insert(id.clone(), replay.native.clone());
                     }
                     let expected = if client_kinds[&id] == "custom_tool_call" {
                         "custom_tool_call_output"
@@ -694,6 +728,51 @@ fn is_hosted_tool_kind(kind: &str) -> bool {
             | "mcp"
     ) || kind.starts_with("web_search_")
         || kind.starts_with("computer_")
+}
+
+fn lower_orphaned_tool_output(item: &Value) -> Result<Value, BpsProtocolError> {
+    const HEADER: &str = "[Historical tool result (original tool call omitted from history)]";
+    match item.get("output") {
+        None | Some(Value::Null) => Ok(message(
+            "user",
+            &format!("{HEADER}:\n(tool call succeeded with no output)"),
+        )),
+        Some(Value::String(text)) if text.trim().is_empty() => Ok(message(
+            "user",
+            &format!("{HEADER}:\n(tool call succeeded with no output)"),
+        )),
+        Some(Value::String(text)) => Ok(message("user", &format!("{HEADER}:\n{text}"))),
+        Some(Value::Array(parts)) => {
+            let mut content = vec![json!({"type": "input_text", "text": HEADER})];
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("output_text" | "text") => {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            content.push(json!({"type": "input_text", "text": text}));
+                        }
+                    }
+                    Some("input_image")
+                        if part
+                            .get("image_url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|url| {
+                                url.get(..5)
+                                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+                            }) =>
+                    {
+                        // message 不支持内联 data: 图片，避免降级孤立输出后触发普通消息图片校验失败
+                        content.push(json!({
+                            "type": "input_text",
+                            "text": "[Inline image from omitted historical tool call was not replayed.]"
+                        }));
+                    }
+                    _ => content.push(part.clone()),
+                }
+            }
+            Ok(json!({"type": "message", "role": "user", "content": content}))
+        }
+        _ => Err(BpsProtocolError::new("Invalid Basispoints content.")),
+    }
 }
 
 fn call_id(item: &Value) -> Result<&str, BpsProtocolError> {

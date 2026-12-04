@@ -99,6 +99,7 @@ pub(super) fn normalize_input(
         }
     }
     let mut hosted_history = BTreeSet::new();
+    let mut dropped_hosted_call_ids = BTreeSet::new();
     if policy.omit_unsupported_hosted_tools {
         input.retain(|item| {
             let Some(kind) = item.get("type").and_then(Value::as_str) else {
@@ -106,6 +107,23 @@ pub(super) fn normalize_input(
             };
             if is_hosted_tool_history_kind(kind) {
                 hosted_history.insert(kind.to_owned());
+                for field in ["call_id", "id"] {
+                    if let Some(id) = item
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        dropped_hosted_call_ids.insert(id.to_owned());
+                    }
+                }
+                false
+            } else if matches!(kind, "function_call_output" | "custom_tool_call_output")
+                && ["call_id", "tool_call_id", "tool_use_id", "id"]
+                    .into_iter()
+                    .filter_map(|field| item.get(field).and_then(Value::as_str))
+                    .any(|id| dropped_hosted_call_ids.contains(id))
+            {
+                // 已被策略省略的托管工具调用（如 tool_search_call）的配对输出一并剥离，避免留成孤立输出
                 false
             } else {
                 true

@@ -1027,3 +1027,54 @@ fn normalizes_optional_nulls_case_keys_and_scalar_strings_while_reporting_safe_s
     assert!(!err.message().contains("SECRET_PATH"));
     assert!(!err.message().contains("not_a_number"));
 }
+
+#[test]
+fn orphaned_tool_output_in_conversation_lowers_to_context_and_item_id_alias_pairs_cleanly() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    // 1. 截断/压缩历史残留的孤立工具输出在多轮上下文中应降级为只读历史消息，不阻断后续对话
+    let orphaned = BpsRequest::prepare(
+        &json!({
+            "input": [
+                {"type": "function_call_output", "call_id": "call_truncated", "output": "old file content"},
+                {"role": "assistant", "content": [{"type": "output_text", "text": "summarized"}]},
+                {"role": "user", "content": "continue"}
+            ]
+        }),
+        "model",
+        identity(),
+        &[],
+    )
+    .unwrap();
+    let input = orphaned.body()["input"].as_array().unwrap();
+    assert!(
+        input
+            .iter()
+            .all(|item| item.get("type").and_then(Value::as_str) != Some("function_call_output"))
+    );
+    assert!(orphaned.body().to_string().contains("old file content"));
+
+    // 2. function_call_output 引用了 function_call.id 而非 call_id 时可映射配对
+    let mapped = BpsRequest::prepare(
+        &json!({
+            "input": [
+                {"type": "function_call", "id": "fc_alias_1", "call_id": "call_real_1", "name": "shell", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "fc_alias_1", "output": "ok"}
+            ]
+        }),
+        "model",
+        identity(),
+        &[],
+    )
+    .unwrap();
+    let output_item = mapped.body()["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    assert_eq!(output_item["call_id"], "call_real_1");
+}
