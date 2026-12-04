@@ -352,6 +352,138 @@ fn truncated_compaction_recovers_only_for_explicit_compaction_trigger() {
 }
 
 #[test]
+fn instructions_forbid_native_excel_skills_tools_in_both_modes() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    for source in [
+        json!({"input": "hello"}),
+        json!({"input": "hello", "tools": [{"type": "function", "name": "shell"}]}),
+    ] {
+        let req = BpsRequest::prepare(&source, "model", identity(), &[]).unwrap();
+        let prompt = req.body()["input"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(prompt.contains("supersedes"));
+        assert!(prompt.contains("list_skills"));
+        assert!(prompt.contains("read_skills"));
+    }
+}
+
+#[test]
+fn stray_native_skills_tool_handling_preserves_valid_batches_and_rejects_standalone() {
+    let identity = || RequestIdentity {
+        task_id: "t".into(),
+        turn_id: "r".into(),
+        prompt_cache_key: None,
+    };
+    let stray = |name: &str, id: &str| json!({"type":"function_call","id":format!("fc_{id}"),"call_id":id,"name":name,"arguments":"{}"});
+    let valid_shell = json!({
+        "type":"function_call",
+        "id":"fc_shell",
+        "call_id":"call_shell",
+        "name":"run_officejs",
+        "arguments":json!({"code":json!({"name":"shell","arguments":{"cmd":"ls"}}).to_string()}).to_string()
+    });
+
+    // 1. 混合批次（推理 + 未声明 list_skills + 合法 run_officejs）：剔除 list_skills，保留推理与 shell 且索引连续
+    let mut bridge = BpsResponse::new(request());
+    let events = bridge
+        .event(json!({
+            "type":"response.completed",
+            "response":{
+                "id":"resp_mix",
+                "status":"completed",
+                "output":[
+                    {"type":"reasoning","id":"rs_1","summary":[]},
+                    stray("list_skills", "call_stray"),
+                    valid_shell
+                ]
+            }
+        }))
+        .unwrap();
+    assert_eq!(events[0]["type"], "response.output_item.added");
+    assert_eq!(events[0]["output_index"], 1);
+    assert_eq!(events[0]["item"]["name"], "shell");
+    let completed = events.last().unwrap();
+    assert_eq!(completed["response"]["output"].as_array().unwrap().len(), 2);
+    assert_eq!(completed["response"]["output"][1]["name"], "shell");
+
+    // 2. 已有正式最终回复 + 尾部多余 read_skills：剔除 read_skills，保留正式回答
+    let mut bridge = BpsResponse::new(request());
+    let events = bridge
+        .event(json!({
+            "type":"response.completed",
+            "response":{
+                "id":"resp_text",
+                "status":"completed",
+                "output":[
+                    {"type":"message","id":"msg_1","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"final answer"}]},
+                    stray("read_skills", "call_read")
+                ]
+            }
+        }))
+        .unwrap();
+    let out = events.last().unwrap()["response"]["output"]
+        .as_array()
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0]["type"], "message");
+
+    // 3. 仅有未声明 list_skills（或仅 commentary + list_skills）：仍拒绝，不返回空完成态
+    for output in [
+        json!([stray("list_skills", "call_only")]),
+        json!([
+            {"type":"message","id":"msg_c","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"checking"}]},
+            stray("read_skills", "call_only_read")
+        ]),
+        // 未声明工具位于已流出消息之前：不可移动已流出项索引，必须拒绝
+        json!([
+            stray("list_skills", "call_before_msg"),
+            {"type":"message","id":"msg_after","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"done"}]}
+        ]),
+    ] {
+        let mut bridge = BpsResponse::new(request());
+        assert!(
+            bridge
+                .event(json!({"type":"response.completed","response":{"id":"resp_err","status":"completed","output":output}}))
+                .is_err()
+        );
+    }
+
+    // 4. 客户端确实声明了同名函数工具时，直接调用并通过 Schema 校验应放行转换
+    let declared = BpsRequest::prepare(
+        &json!({
+            "input":"hello",
+            "tools":[{"type":"function","name":"read_skills","parameters":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}}]
+        }),
+        "model",
+        identity(),
+        &[],
+    )
+    .unwrap();
+    let mut bridge = BpsResponse::new(declared);
+    let events = bridge
+        .event(json!({
+            "type":"response.completed",
+            "response":{
+                "id":"resp_declared",
+                "status":"completed",
+                "output":[{"type":"function_call","id":"fc_rs","call_id":"call_rs","name":"read_skills","arguments":r#"{"name":"rust"}"#}]
+            }
+        }))
+        .unwrap();
+    let call = &events.last().unwrap()["response"]["output"][0];
+    assert_eq!(call["name"], "read_skills");
+    assert_eq!(
+        serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(),
+        json!({"name": "rust"})
+    );
+}
+
+#[test]
 fn changed_history_arguments_do_not_reuse_cached_native_call() {
     let mut bridge = BpsResponse::new(request());
     let native = json!({"type":"function_call","id":"fc_old","call_id":"call_history","name":"run_officejs","arguments":json!({"code":json!({"name":"shell","arguments":{"cmd":"old"}}).to_string(),"summary":"native exact metadata"}).to_string()});
